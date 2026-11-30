@@ -82,8 +82,39 @@ has no uploaded downloads to stage, so one GitHub publication request creates
 the release and tag. The tool then verifies the published notes, prerelease
 status, empty asset list and tag target. Rerunning the workflow recognizes a
 matching release and can finish a matching draft. Resolve any conflicting tag,
-draft or public release before retrying. Products with binary downloads need a
-workflow that also builds and verifies their assets.
+draft or public release before retrying.
+
+## Publish binary downloads
+
+Before signing or notarizing a build, validate the candidate, notes, module
+path and push CI with a read-only job:
+
+```sh
+release check-ci "$VERSION" --commit "$COMMIT" --require-ci test.yml
+```
+
+The product workflow builds the selected commit, signs and notarizes any
+required packages, and checks its expected filenames before it hands the final
+files to the publish job. Put them in one flat directory alongside a
+`checksums.txt` with one SHA-256 line per download in `sha256sum` format.
+Use portable asset basenames with ASCII letters, digits, underscores, hyphens
+and single dots between components. Run the pinned
+publisher from the trusted workflow checkout:
+
+```sh
+release publish-assets "$VERSION" --commit "$COMMIT" --require-ci test.yml --assets dist
+```
+
+The publisher validates the complete directory and checks the same push CI
+and module path as the gated module workflow. It creates a draft targeting the
+selected commit, uploads the checksum file first, then uploads the downloads.
+This records the expected bytes of every download, including any still missing
+when an upload is interrupted.
+It checks GitHub’s uploaded file names, sizes and SHA-256 digests before
+publishing and verifies the release and tag afterwards. Keep the original
+staged files for retries, particularly when signatures contain timestamps.
+A retry can upload missing files to a matching draft or recognize a completed
+release. Conflicting drafts, tags and assets require maintainer intervention.
 
 ## Releasing this CLI
 

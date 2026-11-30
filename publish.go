@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -18,20 +19,17 @@ import (
 	"golang.org/x/mod/semver"
 )
 
-// moduleRelease publishes a module that needs no uploaded downloads. GitHub
-// creates the tag at publication, after the workflow's candidate checks pass.
-type moduleRelease struct {
+// publisher creates the tag only when the candidate and its downloads are verified.
+type publisher struct {
 	*candidate
 
-	repo *repository
+	repo   *repository
+	assets *assetBundle
 }
 
-func (m *moduleRelease) publish(ctx context.Context, out io.Writer, workflow string) error {
+func (m *publisher) publish(ctx context.Context, out io.Writer, workflow string) error {
 	state, err := m.lookup(ctx)
 	if err != nil {
-		return err
-	}
-	if err := state.check(m.candidate); err != nil {
 		return err
 	}
 	if state.release == nil || state.release.Draft {
@@ -40,49 +38,90 @@ func (m *moduleRelease) publish(ctx context.Context, out io.Writer, workflow str
 				return err
 			}
 		}
-		method, path := "POST", m.repo.api()+"/releases"
-		latest := "legacy"
-		pre := semver.Prerelease(m.version) != ""
-		if m.repo.LatestRelease != nil && semver.Compare(m.version, m.repo.LatestRelease.TagName) < 0 {
-			latest = "false"
+		if m.assets != nil && state.release == nil {
+			writeErr := m.write(ctx, nil, true)
+			state, err = m.lookup(ctx)
+			if err == nil && state.release == nil {
+				err = errors.New("GitHub has no matching draft")
+			}
+			if err != nil {
+				return fmt.Errorf("stage %s: %w", m.version, errors.Join(writeErr, err))
+			}
 		}
-		payload := map[string]any{"make_latest": latest}
-		if state.release == nil {
-			payload["tag_name"] = m.version
-			payload["name"] = m.version
-			payload["body"] = string(m.body)
-			payload["target_commitish"] = m.sha
-			payload["prerelease"] = pre
-		} else {
-			method = "PATCH"
-			path += "/" + strconv.FormatInt(state.release.ID, 10)
-			payload["draft"] = false
+		for len(state.missing) != 0 {
+			names := state.missing
+			// The checksum file commits the complete batch to the draft. Upload
+			// it first so a retry with different staged bytes detects a conflict.
+			if slices.Contains(names, checksumFile) {
+				names = []string{checksumFile}
+			}
+			writeErr := m.assets.upload(ctx, m.repo.URL, m.version, names)
+			state, err = m.lookup(ctx)
+			if err == nil && state.release == nil {
+				err = errors.New("draft disappeared after upload")
+			}
+			if err == nil {
+				for _, name := range names {
+					if slices.Contains(state.missing, name) {
+						err = fmt.Errorf("GitHub is missing uploaded asset %q", name)
+						break
+					}
+				}
+			}
+			if err != nil {
+				return fmt.Errorf("stage %s assets: %w", m.version, errors.Join(writeErr, err))
+			}
 		}
-		data, err := json.Marshal(payload)
-		if err != nil {
-			return err
-		}
-		_, writeErr := commandOutput(ctx, bytes.NewReader(data), "gh", "api", "--hostname", m.repo.host,
-			"--method", method, path, "--input", "-", "--silent")
-		// A connection failure can arrive after GitHub accepted the write.
-		// Observe the release and its tag before reporting either outcome.
-		state, err = m.lookup(ctx)
-		if err == nil {
-			err = state.check(m.candidate)
-		}
-		if err == nil && (state.release == nil || state.release.Draft) {
-			err = errors.New("GitHub has no matching published release yet")
-		}
-		if err != nil {
-			return fmt.Errorf("verify %s after publication: %w", m.version, errors.Join(writeErr, err))
+		if state.release == nil || state.release.Draft {
+			writeErr := m.write(ctx, state.release, false)
+			// GitHub can accept a write even when its response is lost.
+			state, err = m.lookup(ctx)
+			if err == nil && (state.release == nil || state.release.Draft) {
+				err = errors.New("GitHub has no matching published release yet")
+			}
+			if err != nil {
+				return fmt.Errorf("verify %s after publication: %w", m.version, errors.Join(writeErr, err))
+			}
 		}
 	}
 	_, err = fmt.Fprintln(out, state.release.URL)
 	return err
 }
 
+func (m *publisher) write(ctx context.Context, existing *githubRelease, draft bool) error {
+	method, path := "POST", m.repo.api()+"/releases"
+	payload := map[string]any{}
+	if existing == nil {
+		payload["tag_name"] = m.version
+		payload["name"] = m.version
+		payload["body"] = string(m.body)
+		payload["target_commitish"] = m.sha
+		payload["prerelease"] = semver.Prerelease(m.version) != ""
+	} else {
+		method = "PATCH"
+		path += "/" + strconv.FormatInt(existing.ID, 10)
+	}
+	if draft || existing != nil {
+		payload["draft"] = draft
+	}
+	if !draft {
+		latest := "legacy"
+		if m.repo.LatestRelease != nil && semver.Compare(m.version, m.repo.LatestRelease.TagName) < 0 {
+			latest = "false"
+		}
+		payload["make_latest"] = latest
+	}
+	data, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	_, err = commandOutput(ctx, bytes.NewReader(data), "gh", "api", "--hostname", m.repo.host,
+		"--method", method, path, "--input", "-", "--silent")
+	return err
+}
+
 // requireCI checks the candidate’s root module path and waits for its push CI.
-func (m *moduleRelease) requireCI(ctx context.Context, workflow string) error {
+func (m *publisher) requireCI(ctx context.Context, workflow string) error {
 	r := m.repo
 	data, err := output(ctx, "gh", "api", "--hostname", r.host, "-H", "Accept: application/vnd.github.raw+json", r.api()+"/contents/go.mod?ref="+m.sha)
 	if err != nil {
@@ -134,7 +173,7 @@ func (m *moduleRelease) requireCI(ctx context.Context, workflow string) error {
 	}
 }
 
-func (m *moduleRelease) lookup(ctx context.Context) (*releaseState, error) {
+func (m *publisher) lookup(ctx context.Context) (*releaseState, error) {
 	// Like gh release view, use GraphQL to include drafts with a pending tag.
 	// https://github.com/cli/cli/issues/6599
 	const query = `query($owner: String!, $name: String!, $version: String!, $ref: String!) {
@@ -189,6 +228,9 @@ func (m *moduleRelease) lookup(ctx context.Context) (*releaseState, error) {
 		}
 		state.release = &release
 	}
+	if err := state.check(m); err != nil {
+		return nil, err
+	}
 	return state, nil
 }
 
@@ -205,21 +247,22 @@ type releaseLookup struct {
 }
 
 type githubRelease struct {
-	ID         int64             `json:"id"`
-	Target     string            `json:"target_commitish"`
-	Body       string            `json:"body"`
-	Prerelease bool              `json:"prerelease"`
-	Draft      bool              `json:"draft"`
-	Assets     []json.RawMessage `json:"assets"`
-	URL        string            `json:"html_url"`
+	ID         int64         `json:"id"`
+	Target     string        `json:"target_commitish"`
+	Body       string        `json:"body"`
+	Prerelease bool          `json:"prerelease"`
+	Draft      bool          `json:"draft"`
+	Assets     []githubAsset `json:"assets"`
+	URL        string        `json:"html_url"`
 }
 
 type releaseState struct {
 	tagSHA  string
 	release *githubRelease
+	missing []string
 }
 
-func (s *releaseState) check(c *candidate) error {
+func (s *releaseState) check(c *publisher) error {
 	if s.tagSHA != "" && s.tagSHA != c.sha {
 		return fmt.Errorf("tag %s points to %s, expected %s", c.version, s.tagSHA, c.sha)
 	}
@@ -237,6 +280,19 @@ func (s *releaseState) check(c *candidate) error {
 		return fmt.Errorf("release %s has a conflicting prerelease setting", c.version)
 	case strings.ReplaceAll(r.Body, "\r\n", "\n") != strings.ReplaceAll(string(c.body), "\r\n", "\n"):
 		return fmt.Errorf("release %s has different public notes", c.version)
+	case c.assets != nil:
+		if r.Draft && s.tagSHA != "" {
+			return fmt.Errorf("draft %s already has a tag", c.version)
+		}
+		missing, err := c.assets.missing(r.Assets)
+		if err != nil {
+			return err
+		}
+		if len(missing) != 0 && !r.Draft {
+			return fmt.Errorf("published release is missing assets: %s", strings.Join(missing, ", "))
+		}
+		s.missing = missing
+		return nil
 	case len(r.Assets) != 0:
 		return fmt.Errorf("release %s has uploaded assets", c.version)
 	default:

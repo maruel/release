@@ -43,12 +43,18 @@ type ghStep struct {
 }
 
 func runGHStep(args []string) int {
+	root, err := os.OpenRoot(os.Getenv("RELEASE_TEST_DIR"))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	defer func() { _ = root.Close() }()
 	const path = "steps.json"
-	data, err := os.ReadFile(path)
+	data, err := root.ReadFile(path)
 	var steps []ghStep
 	if err != nil || json.Unmarshal(data, &steps) != nil || len(steps) == 0 {
 		fmt.Fprintln(os.Stderr, "unexpected additional gh call:", args)
-		_ = os.WriteFile(path, []byte("unexpected gh call"), 0o600)
+		_ = root.WriteFile(path, []byte("unexpected gh call"), 0o600)
 		return 1
 	}
 	step := &steps[0]
@@ -58,9 +64,18 @@ func runGHStep(args []string) int {
 			return 1
 		}
 	}
-	if slices.Contains(args, "--method") && !slices.Equal(step.Args, args) {
+	upload := len(args) > 1 && args[0] == "release" && args[1] == "upload"
+	if (slices.Contains(args, "--method") || upload) && !slices.Equal(step.Args, args) {
 		fmt.Fprintln(os.Stderr, "unexpected mutation:", args)
 		return 1
+	}
+	if upload {
+		for _, name := range args[slices.Index(args, "--")+2:] {
+			if _, err := os.Stat(name); err != nil { // #nosec G703 -- The exact upload argument list was matched against the test fixture above.
+				fmt.Fprintln(os.Stderr, err)
+				return 1
+			}
+		}
 	}
 	if step.JSON != "" {
 		payload, err := io.ReadAll(os.Stdin)
@@ -71,7 +86,7 @@ func runGHStep(args []string) int {
 		}
 	}
 	rest, err := json.Marshal(steps[1:])
-	if err != nil || os.WriteFile(path, rest, 0o600) != nil {
+	if err != nil || root.WriteFile(path, rest, 0o600) != nil {
 		return 1
 	}
 	fmt.Print(step.Output)
@@ -97,7 +112,9 @@ func runWithGH(t *testing.T, args []string, steps ...ghStep) (string, error) {
 	if steps == nil {
 		steps = []ghStep{}
 	}
-	const path = "steps.json"
+	dir := t.TempDir()
+	t.Setenv("RELEASE_TEST_DIR", dir)
+	path := filepath.Join(dir, "steps.json")
 	data, err := json.Marshal(steps)
 	if err != nil {
 		t.Fatal(err)
@@ -142,6 +159,7 @@ func TestRun(t *testing.T) {
 		}
 	}
 	t.Run("publish-module", testPublishModule)
+	t.Run("publish-assets", testPublishAssets)
 	const firstNotes = "# Pending product release notes\n\n- First release."
 	const version = "v1.0.0"
 	const runURL = repoURL + "/actions/runs/254"
@@ -149,6 +167,25 @@ func TestRun(t *testing.T) {
 	pinned := []ghStep{repo, refStep(historySHA, "heads", "BEHIND"), notesStep(historySHA, notes)}
 	dispatch := ghStep{Args: []string{"api", "--hostname", "github.com", "--method", "POST", "-H", "X-GitHub-Api-Version: 2026-03-10", api + "/actions/workflows/release-start.yml/dispatches", "-f", "ref=trunk", "-f", "inputs[version]=" + version, "-f", "inputs[commit]=" + historySHA, "--jq", ".html_url // empty"}, Output: runURL}
 	start := []string{"start", version, "--commit", historySHA}
+	t.Run("check-ci", func(t *testing.T) {
+		args := []string{"check-ci", version, "--commit", historySHA, "--require-ci", "test.yml"}
+		module := ghStep{Args: []string{api + "/contents/go.mod?ref=" + historySHA}, Output: "module github.com/example/product"}
+		ci := ghStep{Args: []string{api + "/actions/workflows/test.yml/runs?event=push&head_sha=" + historySHA + "&per_page=1"}, Output: `{"status":"completed","conclusion":"success"}`}
+		t.Run("valid", func(t *testing.T) {
+			out, err := runWithGH(t, args, append(slices.Clone(pinned), module, ci)...)
+			if err != nil || out != "" {
+				t.Fatalf("got %q, %v", out, err)
+			}
+		})
+		t.Run("error", func(t *testing.T) {
+			missing := ci
+			missing.Output = ""
+			out, err := runWithGH(t, args, append(slices.Clone(pinned), module, missing)...)
+			if err == nil || !strings.Contains(err.Error(), "no test.yml push CI run") || out != "" {
+				t.Fatalf("got %q, %v", out, err)
+			}
+		})
+	})
 	t.Run("valid", func(t *testing.T) {
 		t.Run("dispatch reviewed candidate", func(t *testing.T) {
 			got, err := runWithGH(t, start, append(slices.Clone(pinned), dispatch)...)
@@ -200,6 +237,9 @@ Start command
 			want  string
 		}{
 			{"empty CI workflow", []string{"publish-module", version, "--commit", historySHA, "--require-ci", ""}, nil, "requires a workflow filename"},
+			{"missing check-ci workflow", []string{"check-ci", version, "--commit", historySHA}, nil, "requires --require-ci"},
+			{"missing asset directory", []string{"publish-assets", version, "--commit", historySHA, "--require-ci", "check.yml"}, nil, "usage:"},
+			{"missing asset CI workflow", []string{"publish-assets", version, "--commit", historySHA, "--assets", "."}, nil, "usage:"},
 			{"missing start commit", []string{"start", version}, nil, "requires --commit"},
 			{"missing publish commit", []string{"publish-module", version}, nil, "requires --commit"},
 			{"empty version", []string{"preview", ""}, nil, "expected a full semantic version"},

@@ -19,7 +19,7 @@ import (
 	"golang.org/x/mod/semver"
 )
 
-const usage = "usage: release preview vX.Y.Z [--commit FULL_SHA]\n       release start vX.Y.Z --commit FULL_SHA\n       release publish-module vX.Y.Z --commit FULL_SHA [--require-ci WORKFLOW]"
+const usage = "usage: release preview vX.Y.Z [--commit FULL_SHA]\n       release start vX.Y.Z --commit FULL_SHA\n       release publish-module vX.Y.Z --commit FULL_SHA [--require-ci WORKFLOW]\n       release publish-assets vX.Y.Z --commit FULL_SHA --require-ci WORKFLOW --assets DIR\n       release check-ci vX.Y.Z --commit FULL_SHA --require-ci WORKFLOW"
 
 var fullSHA = regexp.MustCompile("^[0-9a-fA-F]{40}$")
 
@@ -33,13 +33,20 @@ func main() {
 }
 
 func run(ctx context.Context, args []string, out io.Writer) error {
-	commands := []string{"preview", "start", "publish-module"}
+	commands := []string{"preview", "start", "publish-module", "publish-assets", "check-ci"}
 	if slices.Equal(args, []string{"--help"}) || (len(args) == 2 && slices.Contains(commands, args[0]) && args[1] == "--help") {
 		_, err := fmt.Fprintln(out, usage)
 		return err
 	}
-	var workflow string
-	if len(args) == 6 && args[0] == "publish-module" && args[4] == "--require-ci" {
+	var dir, workflow string
+	if len(args) != 0 && args[0] == "publish-assets" {
+		if len(args) != 8 || args[4] != "--require-ci" || args[6] != "--assets" || args[7] == "" {
+			return errors.New(usage)
+		}
+		dir = args[7]
+		args = args[:6]
+	}
+	if len(args) == 6 && slices.Contains([]string{"publish-module", "publish-assets", "check-ci"}, args[0]) && args[4] == "--require-ci" {
 		workflow = args[5]
 		if workflow == "" {
 			return errors.New("--require-ci requires a workflow filename")
@@ -48,6 +55,9 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	}
 	if (len(args) != 2 && len(args) != 4) || !slices.Contains(commands, args[0]) {
 		return errors.New(usage)
+	}
+	if args[0] == "check-ci" && workflow == "" {
+		return errors.New("check-ci requires --require-ci WORKFLOW")
 	}
 	version := args[1]
 	if version == "" || semver.Canonical(version) != version {
@@ -91,9 +101,18 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	switch args[0] {
 	case "start":
 		return repo.start(ctx, out, c)
-	case "publish-module":
-		m := moduleRelease{repo: &repo, candidate: c}
-		return m.publish(ctx, out, workflow)
+	case "publish-module", "publish-assets", "check-ci":
+		p := publisher{repo: &repo, candidate: c}
+		if args[0] == "check-ci" {
+			return p.requireCI(ctx, workflow)
+		}
+		if dir != "" {
+			p.assets, err = loadAssets(dir)
+			if err != nil {
+				return fmt.Errorf("read assets: %w", err)
+			}
+		}
+		return p.publish(ctx, out, workflow)
 	default:
 		return repo.preview(ctx, out, c)
 	}
