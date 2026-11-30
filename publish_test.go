@@ -62,7 +62,7 @@ func testPublishModule(t *testing.T) {
 	const pre = "v3.0.0-rc.1"
 	const stable = "v2.1.0"
 	children := map[string]string{version: f.child(t, version), pre: f.child(t, pre), stable: f.child(t, stable)}
-	candidate := f.candidateSteps(`{"tagName":"v2.0.0"}`)
+	candidate := append(f.candidateSteps(`{"tagName":"v2.0.0"}`), releasesStep("v2.0.0"))
 	lookup := func(v, response string) ghStep {
 		return ghStep{Args: []string{"graphql", "version=" + v, "ref=refs/tags/" + v}, Output: response}
 	}
@@ -80,11 +80,11 @@ func testPublishModule(t *testing.T) {
 	write := func(method, path, payload string) ghStep {
 		return ghStep{Args: []string{"api", "--hostname", "github.com", "--method", method, api + path, "--input", "-", "--silent"}, JSON: payload}
 	}
-	create := func(v string, pre bool, latest string) ghStep {
-		return write("POST", "/releases", fmt.Sprintf(`{"tag_name":%q,"target_commitish":%q,"name":%q,"body":%q,"prerelease":%t,"make_latest":%q}`, v, children[v], v, body, pre, latest))
+	create := func(v string, pre bool, latest, text string) ghStep {
+		return write("POST", "/releases", fmt.Sprintf(`{"tag_name":%q,"target_commitish":%q,"name":%q,"body":%q,"prerelease":%t,"make_latest":%q}`, v, children[v], v, text, pre, latest))
 	}
 	patch := write("PATCH", "/releases/10", `{"draft":false,"make_latest":"false"}`)
-	lostCreate := create(version, false, "false")
+	lostCreate := create(version, false, "false", body)
 	lostCreate.Fail = true
 	guarded := []string{"publish-module", version, "--commit", f.parent, "--require-ci", "check.yml"}
 	module := ghStep{Args: []string{api + "/contents/go.mod?ref=" + f.parent}, Output: "module github.com/example/product"}
@@ -108,17 +108,19 @@ func testPublishModule(t *testing.T) {
 				}
 			})
 		})
+		const stableBody = body + "\n\n[Full Changelog](" + repoURL + "/compare/v2.0.0..." + stable + ")"
+		const preBody = body + "\n\n[Full Changelog](" + repoURL + "/compare/v2.0.0..." + pre + ")"
 		for _, tc := range []struct {
 			name, version string
 			steps         []ghStep
 		}{
-			{"next stable release", stable, []ghStep{lookup(stable, empty.Output), {Args: module.Args, Output: module.Output + "/v2"}, success, create(stable, false, "legacy"), publicRef(stable), details(stable, "trunk", body, "[]", false, false)}},
-			{"create backport", version, []ghStep{empty, module, success, create(version, false, "false"), publishedRef, published}},
+			{"next stable release", stable, []ghStep{compareStep("v2.0.0", f.parent, "ahead"), lookup(stable, empty.Output), {Args: module.Args, Output: module.Output + "/v2"}, success, create(stable, false, "legacy", stableBody), publicRef(stable), details(stable, "trunk", stableBody, "[]", false, false)}},
+			{"create backport", version, []ghStep{empty, module, success, create(version, false, "false", body), publishedRef, published}},
 			{"recover lost publication response", version, []ghStep{empty, module, success, lostCreate, publishedRef, published}},
 			{"resume compatible draft", version, []ghStep{draftRef, draft, module, success, patch, publishedRef, published}},
 			{"repeat successful release", version, []ghStep{publishedRef, published}},
 			{"annotated tag", version, []ghStep{lookup(version, `{"id":10,"kind":"Tag","oid":"`+defaultSHA+`"}`), {Args: []string{api + "/commits/refs%2Ftags%2F" + version}, Output: children[version]}, published}},
-			{"first prerelease", pre, []ghStep{lookup(pre, empty.Output), {Args: module.Args, Output: module.Output + "/v3"}, success, create(pre, true, "legacy"), publicRef(pre), details(pre, "trunk", body, "[]", false, true)}},
+			{"first prerelease", pre, []ghStep{compareStep("v2.0.0", f.parent, "ahead"), lookup(pre, empty.Output), {Args: module.Args, Output: module.Output + "/v3"}, success, create(pre, true, "legacy", preBody), publicRef(pre), details(pre, "trunk", preBody, "[]", false, true)}},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				f.setTip(t, f.parent)

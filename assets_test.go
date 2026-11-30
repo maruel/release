@@ -104,7 +104,9 @@ func testPublishAssets(t *testing.T) {
 	f := newPublicationFixture(t)
 	child := f.child(t, version)
 	args := []string{"publish-assets", version, "--commit", f.parent, "--release-commit", child, "--require-ci", "test.yml", "--assets", dir}
-	candidate := f.candidateSteps("null")
+	const linkedBody = body + "\n\n[Full Changelog](" + repoURL + "/compare/v1.1.0...v1.2.0)"
+	candidate := append(f.candidateSteps(`{"tagName":"v1.2.0"}`), releasesStep(version, "v1.1.1", "v1.1.0"),
+		compareStep("v1.1.1", f.parent, "behind"), compareStep("v1.1.0", f.parent, "identical"))
 	lookup := func(response string) ghStep {
 		return ghStep{Args: []string{"graphql", "version=" + version, "ref=refs/tags/" + version}, Output: response}
 	}
@@ -113,7 +115,7 @@ func testPublishAssets(t *testing.T) {
 	final := lookup(`{"id":7,"kind":"Commit","oid":"` + child + `"}`)
 	module := ghStep{Args: []string{api + "/contents/go.mod?ref=" + f.parent}, Output: "module github.com/example/product"}
 	ci := ghStep{Args: []string{api + "/actions/workflows/test.yml/runs?event=push&branch=trunk&head_sha=" + f.parent + "&per_page=1"}, Output: `{"status":"completed","conclusion":"success"}`}
-	create := ghStep{Args: []string{"api", "--hostname", "github.com", "--method", "POST", api + "/releases", "--input", "-", "--silent"}, JSON: fmt.Sprintf(`{"tag_name":%q,"target_commitish":%q,"name":%q,"body":%q,"prerelease":false,"draft":true}`, version, child, version, body)}
+	create := ghStep{Args: []string{"api", "--hostname", "github.com", "--method", "POST", api + "/releases", "--input", "-", "--silent"}, JSON: fmt.Sprintf(`{"tag_name":%q,"target_commitish":%q,"name":%q,"body":%q,"prerelease":false,"draft":true}`, version, child, version, linkedBody)}
 	publish := ghStep{Args: []string{"api", "--hostname", "github.com", "--method", "PATCH", api + "/releases/7", "--input", "-", "--silent"}, JSON: `{"draft":false,"make_latest":"legacy"}`}
 	upload := func(file string) ghStep {
 		return ghStep{Args: []string{"release", "upload", "--repo", repoURL, "--", version, file}}
@@ -124,7 +126,7 @@ func testPublishAssets(t *testing.T) {
 	sumAsset := asset(checksumFile, manifest)
 	archive := asset(name, payload)
 	details := func(isDraft bool, assets ...string) ghStep {
-		return ghStep{Args: []string{api + "/releases/7"}, Output: fmt.Sprintf(`{"id":7,"target_commitish":%q,"body":%q,"assets":[%s],"draft":%t,"html_url":%q}`, child, body, strings.Join(assets, ","), isDraft, runURL)}
+		return ghStep{Args: []string{api + "/releases/7"}, Output: fmt.Sprintf(`{"id":7,"target_commitish":%q,"body":%q,"assets":[%s],"draft":%t,"html_url":%q}`, child, linkedBody, strings.Join(assets, ","), isDraft, runURL)}
 	}
 	loseResponse := func(s ghStep) ghStep { s.Fail = true; return s }
 	ready := details(true, sumAsset, archive)

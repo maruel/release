@@ -135,6 +135,11 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
+	if action == "preview" || publishing {
+		if err := repo.appendChangelog(ctx, c); err != nil {
+			return err
+		}
+	}
 	switch action {
 	case "start":
 		return repo.start(ctx, out, c)
@@ -250,6 +255,39 @@ func (r *repository) candidate(ctx context.Context, version, sha string) (*candi
 		return nil, fmt.Errorf("commit %s: %s:1: add public release notes below the pending title", sha, notesFile)
 	}
 	return &candidate{version: version, sha: sha, releaseNotes: notes}, nil
+}
+
+// appendChangelog compares published versions on the reviewed parent's history.
+// Later releases on top of the cleanup commit cannot become the base on a retry.
+func (r *repository) appendChangelog(ctx context.Context, c *candidate) error {
+	data, err := output(ctx, "gh", "api", "--hostname", r.host, "--paginate",
+		r.api()+"/releases?per_page=100", "--jq", ".[] | select(.draft == false) | .tag_name")
+	if err != nil {
+		return fmt.Errorf("list published releases: %w", err)
+	}
+	tags := strings.Fields(string(data))
+	semver.Sort(tags)
+	for _, tag := range slices.Backward(tags) {
+		if semver.Canonical(tag) != tag || semver.Compare(tag, c.version) >= 0 {
+			continue
+		}
+		base := tag + "..."
+		data, err := output(ctx, "gh", "api", "--hostname", r.host,
+			r.api()+"/compare/"+base+c.sha+"?per_page=1", "--jq", ".status")
+		if err != nil {
+			return fmt.Errorf("compare %s to reviewed commit %s: %w", tag, c.sha, err)
+		}
+		switch status := strings.TrimSpace(string(data)); status {
+		case "ahead", "identical":
+			c.body = fmt.Appendf(nil, "%s\n\n[Full Changelog](%s/compare/%s%s)", c.body, r.URL, base, c.version)
+			return nil
+		case "behind", "diverged":
+			continue
+		default:
+			return fmt.Errorf("unexpected comparison status for %s and %s: %q", tag, c.sha, status)
+		}
+	}
+	return nil
 }
 
 func (r *repository) preview(ctx context.Context, out io.Writer, c *candidate) error {

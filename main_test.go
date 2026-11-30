@@ -112,6 +112,14 @@ func versionStep(version, response string) ghStep {
 	return ghStep{Args: []string{"graphql", "version=" + version, "ref=refs/tags/" + version}, Output: response}
 }
 
+func releasesStep(tags ...string) ghStep {
+	return ghStep{Args: []string{"--paginate", api + "/releases?per_page=100", ".[] | select(.draft == false) | .tag_name"}, Output: strings.Join(tags, "\n")}
+}
+
+func compareStep(tag, sha, status string) ghStep {
+	return ghStep{Args: []string{api + "/compare/" + tag + "..." + sha + "?per_page=1", "--jq", ".status"}, Output: status}
+}
+
 func notesStep(sha, content string) ghStep {
 	return ghStep{Args: []string{api + "/contents/RELEASE_NOTES.md?ref=" + sha}, Output: content}
 }
@@ -294,12 +302,28 @@ func TestRun(t *testing.T) {
 				t.Fatalf("got %q, %v; want %q", got, err, runURL)
 			}
 		})
+		t.Run("changelog in public body before the documentation queue", func(t *testing.T) {
+			const tag = "v0.3.0"
+			queue := strings.Repeat("- Update the installation guide.\n", 8)
+			steps := []ghStep{repoStep(`{"tagName":"v2.0.0"}`), tipStep(historySHA), free, notesStep(historySHA, "# Pending release notes\n\n"+body+"\n\n## Documentation updates\n"+queue),
+				releasesStep("v2.0.0", tag, "v0.2.0", "v0.10.0", "nightly"),
+				compareStep("v0.10.0", historySHA, "diverged"), compareStep(tag, historySHA, "ahead"),
+				{Args: []string{"release", "view", "--", "v2.0.0"}, Output: "[]"}}
+			got, err := runWithGH(t, []string{"preview", version}, steps...)
+			_, rest, ok := strings.Cut(got, "\nGitHub release body\n\n")
+			public, rest, queued := strings.Cut(rest, "\n\nQueued documentation updates\n\n")
+			docs, _, _ := strings.Cut(rest, "\nStart command\n")
+			want := body + "\n\n[Full Changelog](" + repoURL + "/compare/v0.3.0...v1.0.0)"
+			if err != nil || !ok || !queued || public != want || docs != queue {
+				t.Fatalf("got %q, %v; want public body %q", got, err, want)
+			}
+		})
 		t.Run("preview a module with a pinned tool", func(t *testing.T) {
 			if err := os.WriteFile("go.mod", []byte("module example.com/product\n\ntool (\n github.com/maruel/release\n)\n"), 0o600); err != nil {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { _ = os.Remove("go.mod") })
-			got, err := runWithGH(t, []string{"preview", version}, pinned...)
+			got, err := runWithGH(t, []string{"preview", version}, append(slices.Clone(pinned), releasesStep())...)
 			if err != nil || !strings.HasSuffix(got, "\nStart command\n  go tool release start "+version+" --commit "+historySHA+"\n") {
 				t.Fatalf("got %q, %v", got, err)
 			}
@@ -310,8 +334,8 @@ func TestRun(t *testing.T) {
 			sha   string
 			steps []ghStep
 		}{
-			{"first release on remote default", []string{"preview", version}, defaultSHA, []ghStep{repo, tipStep(defaultSHA), free, notesStep(defaultSHA, firstNotes)}},
-			{"explicit default-branch tip", []string{"preview", "v1.0.0-rc.1", "--commit", historySHA}, historySHA, []ghStep{repo, tipStep(historySHA), versionStep("v1.0.0-rc.1", "{}"), notesStep(historySHA, firstNotes)}},
+			{"first release on remote default", []string{"preview", version}, defaultSHA, []ghStep{repo, tipStep(defaultSHA), free, notesStep(defaultSHA, firstNotes), releasesStep()}},
+			{"explicit default-branch tip", []string{"preview", "v1.0.0-rc.1", "--commit", historySHA}, historySHA, []ghStep{repo, tipStep(historySHA), versionStep("v1.0.0-rc.1", "{}"), notesStep(historySHA, firstNotes), releasesStep()}},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				got, err := runWithGH(t, tc.args, tc.steps...)

@@ -41,6 +41,10 @@ Start the root `RELEASE_NOTES.md` with `# Pending release notes` or
 A short list or paragraph is sufficient. For longer releases, use unique,
 nonempty sections with plain-text `##` headings.
 
+Preview and publication append a **Full Changelog** link to the public body when
+an earlier release is available. The link compares the highest lower published
+Go version (including prereleases) in the reviewed commit’s history to the new tag.
+
 Products that publish live guides can end with `## Documentation updates`
 and the queued edits. Use that exact heading so the tool can exclude the
 queue from the GitHub release body. A file containing only its title is the
