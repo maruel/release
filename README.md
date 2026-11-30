@@ -73,7 +73,10 @@ already out and `v1.2.3` is the last 1.2 release, preview the fix with:
 release preview v1.2.4 --branch fix-timeout
 ```
 
-Any pushed branch name works. Keep the branch until publication finishes.
+Any pushed branch name works. Its push must run the CI workflow named by
+`--require-ci` in the default branch's release workflow. When branching from
+an old tag, bring over any CI rename or required checks before pushing the
+candidate. Keep the branch until publication finishes.
 An older version requires an explicitly selected non-default branch. Its
 history must include the latest stable patch in the requested major/minor
 line and exclude newer published versions. The newer stable release keeps
@@ -114,7 +117,7 @@ workflow, publisher and any steps with signing credentials on the trusted
 default-branch checkout.
 
 ```sh
-release publish-module "$VERSION" --branch "$RELEASE_BRANCH" --commit "$COMMIT" --require-ci check.yml
+release publish-module "$VERSION" --branch "$RELEASE_BRANCH" --commit "$COMMIT" --require-ci ci.yml
 ```
 
 The tool checks the root module path and allows a minute for the selected branch’s
@@ -138,7 +141,7 @@ packaging clone. Pass that SHA to the product’s build recipe so it can tag
 the child privately and stamp the binaries before signing.
 
 ```sh
-release_sha=$(go tool release prepare "$VERSION" --branch "$RELEASE_BRANCH" --commit "$COMMIT" --require-ci test.yml)
+release_sha=$(go tool release prepare "$VERSION" --branch "$RELEASE_BRANCH" --commit "$COMMIT" --require-ci ci.yml)
 scripts/package_release.sh "$VERSION" "$release_sha" "$RUNNER_TEMP/archives"
 echo "release_sha=$release_sha" >> "$GITHUB_OUTPUT"
 ```
@@ -151,7 +154,7 @@ single dots between components.
 
 ```sh
 go tool release publish-assets "$VERSION" --branch "$RELEASE_BRANCH" --commit "$COMMIT" \
-  --release-commit "$RELEASE_SHA" --require-ci test.yml --assets dist
+  --release-commit "$RELEASE_SHA" --require-ci ci.yml --assets dist
 ```
 
 The publisher reconstructs the child, checks it against the SHA supplied by
