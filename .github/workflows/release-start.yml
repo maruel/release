@@ -13,9 +13,6 @@ on:
         required: true
         type: string
 
-permissions:
-  contents: read
-
 concurrency:
   group: release-start-${{ inputs.version }}
   cancel-in-progress: false
@@ -23,7 +20,7 @@ concurrency:
 env:
   VERSION: ${{ inputs.version }}
   COMMIT: ${{ inputs.commit }}
-  RELEASE_TOOL_REVISION: f373fd9731f6350a091b91ebb38710b3065c24c4
+  RELEASE_TOOL_REVISION: ${{ github.sha }}
   GOWORK: "off"
 
 defaults:
@@ -31,47 +28,13 @@ defaults:
     shell: bash
 
 jobs:
-  verify:
+  publish:
     if: github.repository == 'maruel/release' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ github.sha }}
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: actions/setup-go@v7
-        with:
-          go-version-file: go.mod
-          cache: false
-      - name: Validate version, published commit and release body
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: go run "github.com/maruel/release@${RELEASE_TOOL_REVISION}" preview "$VERSION" --commit "$COMMIT"
-      - name: Select the candidate and check its module path
-        run: |
-          git switch --detach "$COMMIT"
-          major=${VERSION%%.*}
-          module=github.com/maruel/release
-          case "$major" in
-            v0|v1) ;;
-            *) module="$module/$major" ;;
-          esac
-          actual=$(go list -m)
-          if [[ "$actual" != "$module" ]]; then
-            echo "Version $VERSION requires module $module; the candidate declares $actual" >&2
-            exit 1
-          fi
-      - run: make verify
-      - run: make test
-
-  publish:
-    needs: verify
-    runs-on: ubuntu-latest
     permissions:
+      actions: read
       contents: write
     steps:
-      # Run only the pinned publisher on this runner. The candidate ran on the verify runner.
       - uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}
@@ -80,7 +43,9 @@ jobs:
         with:
           go-version-file: go.mod
           cache: false
-      - name: Publish the verified module
+      - name: Check push CI and publish the module
         env:
           GH_TOKEN: ${{ github.token }}
-        run: go run "github.com/maruel/release@${RELEASE_TOOL_REVISION}" publish-module "$VERSION" --commit "$COMMIT"
+        run: >-
+          go run "github.com/maruel/release@${RELEASE_TOOL_REVISION}"
+          publish-module "$VERSION" --commit "$COMMIT" --require-ci check.yml

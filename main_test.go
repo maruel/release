@@ -199,6 +199,7 @@ Start command
 			steps []ghStep
 			want  string
 		}{
+			{"empty CI workflow", []string{"publish-module", version, "--commit", historySHA, "--require-ci", ""}, nil, "requires a workflow filename"},
 			{"missing start commit", []string{"start", version}, nil, "requires --commit"},
 			{"missing publish commit", []string{"publish-module", version}, nil, "requires --commit"},
 			{"empty version", []string{"preview", ""}, nil, "expected a full semantic version"},

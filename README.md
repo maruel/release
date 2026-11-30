@@ -59,15 +59,22 @@ check the repository’s Actions runs before starting another one.
 ## Adopt the module workflow
 
 Use [this repository’s workflow](.github/workflows/release-start.yml) as an example.
-Put the workflow on the product’s default branch
-and give the caller permission to dispatch Actions. Pin the release tool to a
-published commit. Run the candidate’s checks in a job with read-only access.
-After it succeeds, a separate job with `contents: write` runs the pinned tool
-from a checkout whose `origin` points to the product.
+Put the workflow on the product’s default branch and give the caller permission
+to dispatch Actions. Run the pinned release tool from a trusted checkout of
+the product. Grant the publishing job `actions: read` and `contents: write`.
+Pass the filename of the product’s push CI workflow:
 
 ```sh
-release publish-module "$VERSION" --commit "$COMMIT"
+release publish-module "$VERSION" --commit "$COMMIT" --require-ci check.yml
 ```
+
+With `--require-ci`, the publisher checks the root module path at the selected commit
+against the repository and version before creating a release or publishing a draft.
+It looks up the latest push run of the named workflow for that exact commit. A successful
+run permits publication. A pending run is polled for up to an hour. A missing
+run or an unsuccessful conclusion stops publication. The same gate applies to
+manual dispatches in the Actions UI. Workflows that run their own checks can
+continue to invoke `publish-module` without `--require-ci`.
 
 Keep candidate code out of the write-enabled job and serialize releases of the
 same version. The tool reads the public notes at the selected commit. A Go module
@@ -81,8 +88,8 @@ workflow that also builds and verifies their assets.
 ## Releasing this CLI
 
 Record user-visible changes in `RELEASE_NOTES.md` as they land. To cut a release,
-preview the chosen version and run the printed start command. The workflow uses
-a pinned, previously published revision of this CLI. After publication, clear
+preview the chosen version and run the printed start command. The workflow runs the CLI from the exact default-branch commit selected by
+GitHub for the dispatch. After publication, clear
 the shipped entries and retain any newer notes.
 
 ## Development

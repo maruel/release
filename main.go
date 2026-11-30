@@ -19,7 +19,7 @@ import (
 	"golang.org/x/mod/semver"
 )
 
-const usage = "usage: release preview vX.Y.Z [--commit FULL_SHA]\n       release start vX.Y.Z --commit FULL_SHA\n       release publish-module vX.Y.Z --commit FULL_SHA"
+const usage = "usage: release preview vX.Y.Z [--commit FULL_SHA]\n       release start vX.Y.Z --commit FULL_SHA\n       release publish-module vX.Y.Z --commit FULL_SHA [--require-ci WORKFLOW]"
 
 var fullSHA = regexp.MustCompile("^[0-9a-fA-F]{40}$")
 
@@ -37,6 +37,14 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	if slices.Equal(args, []string{"--help"}) || (len(args) == 2 && slices.Contains(commands, args[0]) && args[1] == "--help") {
 		_, err := fmt.Fprintln(out, usage)
 		return err
+	}
+	var workflow string
+	if len(args) == 6 && args[0] == "publish-module" && args[4] == "--require-ci" {
+		workflow = args[5]
+		if workflow == "" {
+			return errors.New("--require-ci requires a workflow filename")
+		}
+		args = args[:4]
 	}
 	if (len(args) != 2 && len(args) != 4) || !slices.Contains(commands, args[0]) {
 		return errors.New(usage)
@@ -85,7 +93,7 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 		return repo.start(ctx, out, c)
 	case "publish-module":
 		m := moduleRelease{repo: &repo, candidate: c}
-		return m.publish(ctx, out)
+		return m.publish(ctx, out, workflow)
 	default:
 		return repo.preview(ctx, out, c)
 	}

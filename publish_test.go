@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 )
 
 func testPublishModule(t *testing.T) {
@@ -32,7 +33,28 @@ func testPublishModule(t *testing.T) {
 	lostCreate.Fail = true
 	const pre = "v3.0.0-rc.1"
 	const stable = "v2.1.0"
+	guarded := []string{"publish-module", version, "--commit", historySHA, "--require-ci", "check.yml"}
+	module := ghStep{Args: []string{api + "/contents/go.mod?ref=" + historySHA}, Output: "module github.com/example/product"}
+	ci := func(status, conclusion string) ghStep {
+		return ghStep{Args: []string{api + "/actions/workflows/check.yml/runs?event=push&head_sha=" + historySHA + "&per_page=1"}, Output: fmt.Sprintf(`{"status":%q,"conclusion":%q,"html_url":"https://github.com/example/product/actions/runs/3"}`, status, conclusion)}
+	}
+	success := ci("completed", "success")
 	t.Run("valid", func(t *testing.T) {
+		t.Run("published release needs no new CI evidence", func(t *testing.T) {
+			got, err := runWithGH(t, guarded, append(slices.Clone(candidate), publishedRef, published)...)
+			if err != nil || got != repoURL+"/releases/tag/"+version+"\n" {
+				t.Fatalf("publish returned %q, %v", got, err)
+			}
+		})
+		t.Run("wait for candidate CI before publishing draft", func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				steps := append(slices.Clone(candidate), draftRef, draft, module, ci("queued", ""), success, patch, publishedRef, published)
+				got, err := runWithGH(t, guarded, steps...)
+				if err != nil || got != repoURL+"/releases/tag/"+version+"\n" {
+					t.Fatalf("publish returned %q, %v", got, err)
+				}
+			})
+		})
 		for _, tc := range []struct {
 			name, version string
 			steps         []ghStep
@@ -55,6 +77,31 @@ func testPublishModule(t *testing.T) {
 		}
 	})
 	t.Run("error", func(t *testing.T) {
+		missing := success
+		missing.Output = ""
+		denied := missing
+		denied.Fail = true
+		wrongModule := module
+		wrongModule.Output += "/v2"
+		for _, tc := range []struct {
+			name  string
+			steps []ghStep
+			want  string
+		}{
+			{"missing CI", []ghStep{module, missing}, "no check.yml push CI run"},
+			{"failed CI", []ghStep{module, ci("completed", "failure")}, `concluded "failure"`},
+			{"cancelled CI", []ghStep{module, ci("completed", "cancelled")}, `concluded "cancelled"`},
+			{"CI unavailable", []ghStep{module, denied}, "look up check.yml push CI"},
+			{"wrong module path", []ghStep{wrongModule}, "requires module github.com/example/product"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				steps := append(slices.Clone(candidate), empty)
+				got, err := runWithGH(t, guarded, append(steps, tc.steps...)...)
+				if err == nil || !strings.Contains(err.Error(), tc.want) || got != "" {
+					t.Fatalf("got %q, %v; want %q", got, err, tc.want)
+				}
+			})
+		}
 		for _, tc := range []struct {
 			name  string
 			steps []ghStep

@@ -8,8 +8,12 @@ import (
 	"fmt"
 	"io"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
+	"time"
+
+	"golang.org/x/mod/modfile"
 
 	"golang.org/x/mod/semver"
 )
@@ -22,7 +26,7 @@ type moduleRelease struct {
 	repo *repository
 }
 
-func (m *moduleRelease) publish(ctx context.Context, out io.Writer) error {
+func (m *moduleRelease) publish(ctx context.Context, out io.Writer, workflow string) error {
 	state, err := m.lookup(ctx)
 	if err != nil {
 		return err
@@ -31,6 +35,11 @@ func (m *moduleRelease) publish(ctx context.Context, out io.Writer) error {
 		return err
 	}
 	if state.release == nil || state.release.Draft {
+		if workflow != "" {
+			if err := m.requireCI(ctx, workflow); err != nil {
+				return err
+			}
+		}
 		method, path := "POST", m.repo.api()+"/releases"
 		latest := "legacy"
 		pre := semver.Prerelease(m.version) != ""
@@ -70,6 +79,59 @@ func (m *moduleRelease) publish(ctx context.Context, out io.Writer) error {
 	}
 	_, err = fmt.Fprintln(out, state.release.URL)
 	return err
+}
+
+// requireCI checks the candidate’s root module path and waits for its push CI.
+func (m *moduleRelease) requireCI(ctx context.Context, workflow string) error {
+	r := m.repo
+	data, err := output(ctx, "gh", "api", "--hostname", r.host, "-H", "Accept: application/vnd.github.raw+json", r.api()+"/contents/go.mod?ref="+m.sha)
+	if err != nil {
+		return fmt.Errorf("read go.mod at %s: %w", m.sha, err)
+	}
+	want := r.host + "/" + r.owner + "/" + r.name
+	if major := semver.Major(m.version); major != "v0" && major != "v1" {
+		want += "/" + major
+	}
+	if got := modfile.ModulePath(data); got != want {
+		return fmt.Errorf("version %s requires module %s; candidate declares %q", m.version, want, got)
+	}
+
+	path := r.api() + "/actions/workflows/" + url.PathEscape(workflow) + "/runs?event=push&head_sha=" + m.sha + "&per_page=1"
+	ctx, cancel := context.WithTimeout(ctx, time.Hour)
+	defer cancel()
+	var waitingURL string
+	for {
+		data, err := output(ctx, "gh", "api", "--hostname", r.host, path, "--jq", ".workflow_runs[0] // empty")
+		if err != nil {
+			return fmt.Errorf("look up %s push CI at %s: %w", workflow, m.sha, err)
+		}
+		var run ciRun
+		if len(bytes.TrimSpace(data)) == 0 {
+			return fmt.Errorf("no %s push CI run for %s", workflow, m.sha)
+		}
+		if err := json.Unmarshal(data, &run); err != nil {
+			return fmt.Errorf("read %s push CI run: %w", workflow, err)
+		}
+		switch run.Status {
+		case "completed":
+			if run.Conclusion != "success" {
+				return fmt.Errorf("%s push CI at %s concluded %q: %s", workflow, m.sha, run.Conclusion, run.URL)
+			}
+			return nil
+		case "requested", "queued", "waiting", "pending", "in_progress":
+			if run.URL != waitingURL {
+				fmt.Fprintln(os.Stderr, "Waiting for", workflow, run.URL)
+				waitingURL = run.URL
+			}
+			select {
+			case <-ctx.Done():
+				return fmt.Errorf("waiting for %s push CI at %s (%s): %w", workflow, m.sha, run.URL, ctx.Err())
+			case <-time.After(10 * time.Second):
+			}
+		default:
+			return fmt.Errorf("unexpected %s push CI status %q: %s", workflow, run.Status, run.URL)
+		}
+	}
 }
 
 func (m *moduleRelease) lookup(ctx context.Context) (*releaseState, error) {
@@ -128,6 +190,12 @@ func (m *moduleRelease) lookup(ctx context.Context) (*releaseState, error) {
 		state.release = &release
 	}
 	return state, nil
+}
+
+type ciRun struct {
+	Status     string `json:"status"`
+	Conclusion string `json:"conclusion"`
+	URL        string `json:"html_url"`
 }
 
 type releaseLookup struct {
