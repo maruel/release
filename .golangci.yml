@@ -1,0 +1,109 @@
+version: "2"
+run:
+  tests: true
+linters:
+  enable:
+    - asasalint
+    - asciicheck
+    - bidichk
+    - bodyclose
+    - canonicalheader
+    - commentcheck
+    - contextcheck
+    - copyloopvar
+    - dupl
+    - dupword
+    - durationcheck
+    - embeddedstructfieldcheck
+    - errchkjson
+    - errname
+    - errorlint
+    - exhaustive
+    - exptostd
+    - fatcontext
+    - forcetypeassert
+    - funcorder
+    - gocheckcompilerdirectives
+    - gochecksumtype
+    - gocritic
+    - godoclint
+    - godot
+    - gomoddirectives
+    - goprintffuncname
+    - gosec
+    - gosmopolitan
+    - grouper
+    - iface
+    - importas
+    - inamedparam
+    - intrange
+    - iotamixing
+    - loggercheck
+    - makezero
+    - methodfilecheck
+    - mirror
+    - modernize
+    - musttag
+    - nakedret
+    - nilerr
+    - nilnesserr
+    - nilnil
+    - noctx
+    - nolintlint
+    - nosprintfhostport
+    - perfsprint
+    - prealloc
+    - predeclared
+    - reassign
+    - recvcheck
+    - revive
+    - sloglint
+    - sqlclosecheck
+    - tparallel
+    - unconvert
+    - unparam
+    - unused
+    - usestdlibvars
+    - usetesting
+    - wastedassign
+    - whitespace
+  settings:
+    custom:
+      commentcheck:
+        type: module
+        description: Exported declarations need doc comments starting with their name; doc comments must attach to their declaration.
+        settings: {}
+      methodfilecheck:
+        type: module
+        description: Methods must be declared in the same file as their receiver type, in one contiguous block.
+        settings: {}
+    exhaustive:
+      default-signifies-exhaustive: true
+    gocritic:
+      enabled-tags:
+        - diagnostic
+        - style
+        - performance
+      disabled-checks:
+        - commentedOutCode
+        - exitAfterDefer
+        - unnamedResult
+    gosec:
+      excludes:
+        - G101
+        - G107
+        - G110
+        - G115
+        - G204
+        - G301
+        - G302
+        - G304
+        - G306
+    revive:
+      rules:
+        - name: exported
+          disabled: false
+formatters:
+  enable:
+    - gofmt
+    - goimports

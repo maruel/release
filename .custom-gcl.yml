@@ -1,0 +1,5 @@
+plugins:
+  - module: github.com/maruel/methodfilecheck
+    version: v0.1.1
+  - module: github.com/maruel/commentcheck
+    version: v0.1.0
