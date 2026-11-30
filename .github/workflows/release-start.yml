@@ -20,7 +20,6 @@ concurrency:
 env:
   VERSION: ${{ inputs.version }}
   COMMIT: ${{ inputs.commit }}
-  RELEASE_TOOL_REVISION: ${{ github.sha }}
   GOWORK: "off"
 
 defaults:
@@ -47,5 +46,5 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: >-
-          go run "github.com/maruel/release@${RELEASE_TOOL_REVISION}"
+          go run .
           publish-module "$VERSION" --commit "$COMMIT" --require-ci check.yml
