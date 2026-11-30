@@ -79,16 +79,26 @@ func (r gitRepository) releaseCommit(ctx context.Context, c *candidate) (string,
 // work on top of the release commit; it must leave that work in place.
 func (r gitRepository) advanceRelease(ctx context.Context, c *candidate, branchName string) error {
 	ref := "refs/heads/" + branchName
-	_, pushErr := r.remoteGit(ctx, []string{"push", "--no-follow-tags", "--no-verify", "--recurse-submodules=no",
-		"--force-with-lease=" + ref + ":" + c.sha}, c.releaseSHA+":"+ref)
+	pushErr := c.branchErr
 	if pushErr == nil {
-		return nil
+		_, pushErr = r.remoteGit(ctx, []string{"push", "--no-follow-tags", "--no-verify", "--recurse-submodules=no",
+			"--force-with-lease=" + ref + ":" + c.sha}, c.releaseSHA+":"+ref)
+		if pushErr == nil {
+			return nil
+		}
 	}
 	out, err := r.remoteGit(ctx, []string{"ls-remote", "--refs"}, ref)
 	if err != nil {
 		return errors.Join(pushErr, err)
 	}
-	sha, _, _ := strings.Cut(string(out), "\t")
+	// ls-remote patterns also match a suffix of another refname.
+	var sha string
+	for line := range strings.SplitSeq(string(out), "\n") {
+		if oid, name, ok := strings.Cut(line, "\t"); ok && name == ref {
+			sha = oid
+			break
+		}
+	}
 	switch sha {
 	case c.releaseSHA:
 		return nil
@@ -103,7 +113,7 @@ func (r gitRepository) advanceRelease(ctx context.Context, c *candidate, branchN
 			return nil
 		}
 	}
-	return fmt.Errorf("default branch %s moved from %s; preview its new tip before starting another release: %w", branchName, c.sha, pushErr)
+	return fmt.Errorf("branch %s moved from %s; preview its new tip before starting another release: %w", branchName, c.sha, pushErr)
 }
 
 func (r gitRepository) fetch(ctx context.Context, sha string) error {

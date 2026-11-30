@@ -242,6 +242,98 @@ func TestRun(t *testing.T) {
 	pinned := slices.Insert(slices.Clone(candidate), 2, free)
 	dispatch := ghStep{Args: []string{"api", "--hostname", "github.com", "--method", "POST", "-H", "X-GitHub-Api-Version: 2026-03-10", api + "/actions/workflows/release-start.yml/dispatches", "-f", "ref=trunk", "-f", "inputs[version]=" + version, "-f", "inputs[commit]=" + historySHA, "--jq", ".html_url // empty"}, Output: runURL}
 	start := []string{"start", version, "--commit", historySHA}
+	t.Run("short lived backport branch", func(t *testing.T) {
+		const branchName = "fix/owner's-timeout"
+		const branchVersion = "v1.0.1"
+		const base = "v1.0.0"
+		const latest = "v1.1.0"
+		args := []string{"start", branchVersion, "--branch", branchName}
+		branchTip := ghStep{Args: []string{api + "/commits/refs%2Fheads%2Ffix%2Fowner%27s-timeout"}, Output: historySHA}
+		calls := []ghStep{repoStep(`{"tagName":"v1.1.0"}`), branchTip, versionStep(branchVersion, "{}"), notesStep(historySHA, notes), releasesStep(base, latest)}
+		probe := func(newer, prior string, extra ...ghStep) []ghStep {
+			return append(append(slices.Clone(calls), compareStep(latest, historySHA, newer), compareStep(base, historySHA, prior)), extra...)
+		}
+		t.Run("valid", func(t *testing.T) {
+			send := dispatch
+			send.Args = slices.Clone(send.Args)
+			send.Args[slices.Index(send.Args, "inputs[version]="+version)] = "inputs[version]=" + branchVersion
+			send.Args = slices.Insert(send.Args, len(send.Args)-2, "-f", "inputs[branch]="+branchName)
+			got, err := runWithGH(t, args, probe("diverged", "ahead", send)...)
+			if err != nil || got != runURL+"\n" {
+				t.Fatalf("dispatch returned %q, %v", got, err)
+			}
+			got, err = runWithGH(t, append([]string{"preview"}, args[1:]...), probe("behind", "ahead", ghStep{Args: []string{"release", "view", "--", base}, Output: "[]"})...)
+			want := fmt.Sprintf(`Release     %s %s
+Commit      %s
+Branch      %s
+Previous    %s (previous release on this branch)
+Compare     %s/compare/%s...%s
+
+Expected downloads (estimated from %s)
+  No uploaded assets in that release.
+
+GitHub release body
+
+%s
+
+[Full Changelog](%s/compare/%s...%s)
+
+Queued documentation updates
+
+- Private guide edits.
+
+Start command
+  release start %s --commit %s --branch 'fix/owner'\''s-timeout'
+`, repoURL, branchVersion, historySHA, branchName, base, repoURL, base, historySHA, base, body, repoURL, base, branchVersion, branchVersion, historySHA)
+			if err != nil || got != want {
+				t.Fatalf("preview returned %q, %v; want %q", got, err, want)
+			}
+			// The most recent prerelease supplies the changelog while the last
+			// stable patch still has to be present in the reviewed history.
+			rc := "v1.0.1-rc.1"
+			prerelease := append(slices.Clone(calls[:4]), releasesStep(base, rc, latest), compareStep(latest, historySHA, "diverged"), compareStep(rc, historySHA, "ahead"), compareStep(base, historySHA, "ahead"), ghStep{Args: []string{"release", "view", "--", rc}, Output: "[]"})
+			got, err = runWithGH(t, append([]string{"preview"}, args[1:]...), prerelease...)
+			want = strings.ReplaceAll(want, base, rc)
+			if err != nil || got != want {
+				t.Fatalf("preview with prerelease base returned %q, %v; want %q", got, err, want)
+			}
+		})
+		t.Run("error", func(t *testing.T) {
+			for _, tc := range []struct{ newer, prior, want string }{
+				{"ahead", "ahead", "already contains v1.1.0"},
+				{"diverged", "diverged", "must include"},
+			} {
+				if _, err := runWithGH(t, args, probe(tc.newer, tc.prior)...); err == nil || !strings.Contains(err.Error(), tc.want) {
+					t.Fatalf("got %v, want %s", err, tc.want)
+				}
+			}
+			const future = "v1.20.1"
+			forward := []string{"start", future, "--branch", branchName}
+			if _, err := runWithGH(t, forward, calls[0], branchTip, versionStep(future, "{}"), calls[3], calls[4], compareStep("v1.1.0", historySHA, "diverged"), compareStep("v1.0.0", historySHA, "ahead")); err == nil || !strings.Contains(err.Error(), "must include v1.1.0") {
+				t.Fatalf("forward release from stale branch: %v", err)
+			}
+
+			if _, err := runWithGH(t, args[:2], calls[0], tipStep(historySHA), calls[2], calls[3], calls[4], compareStep(base, historySHA, "ahead")); err == nil || !strings.Contains(err.Error(), "select the branch") {
+				t.Fatalf("implicit default backport: %v", err)
+			}
+			if _, err := runWithGH(t, append(slices.Clone(args), "--commit", foreignSHA), calls[0], branchTip); err == nil || !strings.Contains(err.Error(), branchName) {
+				t.Fatalf("stale branch SHA: %v", err)
+			}
+			if _, err := runWithGH(t, forward[:2], calls[0], tipStep(historySHA), versionStep(future, "{}"), calls[3], calls[4], compareStep(latest, historySHA, "diverged"), compareStep(base, historySHA, "ahead")); err == nil || !strings.Contains(err.Error(), "must include "+latest) {
+				t.Fatalf("default branch missing latest hotfix: %v", err)
+			}
+			for _, tc := range []struct{ tag, want string }{
+				{"v0.9.0", "no published stable release"},
+				{"v1.0.2", "already has a newer patch"},
+			} {
+				steps := append(slices.Clone(calls[:4]), releasesStep(tc.tag, latest), compareStep(latest, historySHA, "diverged"), compareStep(tc.tag, historySHA, "diverged"))
+				if _, err := runWithGH(t, args, steps...); err == nil || !strings.Contains(err.Error(), tc.want) {
+					t.Fatalf("got %v, want %s", err, tc.want)
+				}
+			}
+		})
+	})
+
 	t.Run("check-ci", func(t *testing.T) {
 		args := []string{"check-ci", version, "--commit", historySHA, "--require-ci", "test.yml"}
 		module := ghStep{Args: []string{api + "/contents/go.mod?ref=" + historySHA}, Output: "module github.com/example/product"}
@@ -305,10 +397,10 @@ func TestRun(t *testing.T) {
 		t.Run("changelog in public body before the documentation queue", func(t *testing.T) {
 			const tag = "v0.3.0"
 			queue := strings.Repeat("- Update the installation guide.\n", 8)
-			steps := []ghStep{repoStep(`{"tagName":"v2.0.0"}`), tipStep(historySHA), free, notesStep(historySHA, "# Pending release notes\n\n"+body+"\n\n## Documentation updates\n"+queue),
+			steps := []ghStep{repoStep(`{"tagName":"v0.3.0"}`), tipStep(historySHA), free, notesStep(historySHA, "# Pending release notes\n\n"+body+"\n\n## Documentation updates\n"+queue),
 				releasesStep("v2.0.0", tag, "v0.2.0", "v0.10.0", "nightly"),
 				compareStep("v0.10.0", historySHA, "diverged"), compareStep(tag, historySHA, "ahead"),
-				{Args: []string{"release", "view", "--", "v2.0.0"}, Output: "[]"}}
+				{Args: []string{"release", "view", "--", tag}, Output: "[]"}}
 			got, err := runWithGH(t, []string{"preview", version}, steps...)
 			_, rest, ok := strings.Cut(got, "\nGitHub release body\n\n")
 			public, rest, queued := strings.Cut(rest, "\n\nQueued documentation updates\n\n")
@@ -371,6 +463,7 @@ Start command
 			steps []ghStep
 			want  string
 		}{
+			{"invalid branch", []string{"start", version, "--branch", "fix..bug"}, nil, "literal short Git branch"},
 			{"empty CI workflow", []string{"publish-module", version, "--commit", historySHA, "--require-ci", ""}, nil, "workflow filename"},
 			{"missing check-ci workflow", []string{"check-ci", version, "--commit", historySHA}, nil, "requires --require-ci"},
 			{"missing asset directory", []string{"publish-assets", version, "--commit", historySHA, "--require-ci", "check.yml"}, nil, "usage:"},
@@ -382,9 +475,9 @@ Start command
 			{"tag without a release", []string{"preview", version}, []ghStep{repo, tipStep(historySHA), versionStep(version, `{"kind":"Tag","oid":"`+defaultSHA+`"}`)}, "already has a tag or release"},
 			{"draft without a tag", start, []ghStep{repo, tipStep(historySHA), versionStep(version, `{"id":42}`)}, "already has a tag or release"},
 			{"published release", start, []ghStep{repo, tipStep(historySHA), versionStep(version, `{"id":42,"kind":"Commit","oid":"`+defaultSHA+`"}`)}, "already has a tag or release"},
-			{"stale preview", []string{"preview", version, "--commit", foreignSHA}, []ghStep{repo, tipStep(defaultSHA)}, "not the default branch tip"},
-			{"stale start", start, []ghStep{repo, tipStep(defaultSHA)}, "not the default branch tip"},
-			{"stale build", []string{"prepare", version, "--commit", historySHA, "--require-ci", "ci.yml"}, []ghStep{repo, tipStep(defaultSHA)}, "not the default branch tip"},
+			{"stale preview", []string{"preview", version, "--commit", foreignSHA}, []ghStep{repo, tipStep(defaultSHA)}, "not the tip of trunk"},
+			{"stale start", start, []ghStep{repo, tipStep(defaultSHA)}, "not the tip of trunk"},
+			{"stale build", []string{"prepare", version, "--commit", historySHA, "--require-ci", "ci.yml"}, []ghStep{repo, tipStep(defaultSHA)}, "not the tip of trunk"},
 			{"workflow unavailable", start, append(slices.Clone(pinned), failedDispatch), "before retrying"},
 			{"dispatch response lost", start, append(slices.Clone(pinned), noURL), "before retrying"},
 			{"title-only release", start, []ghStep{repo, tipStep(historySHA), free, notesStep(historySHA, "# Pending release notes\n")}, "add public release notes"},

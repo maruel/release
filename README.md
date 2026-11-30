@@ -23,12 +23,14 @@ Use a canonical Go version tag with a full major, minor and patch. Prerelease
 suffixes such as `-rc.1` are supported.
 
 The tool uses the GitHub repository addressed by the checkout's `origin`.
-With no `--commit`, the tool selects the current remote default-branch tip. If
-you supply a SHA, it must still be that tip. A moving branch requires a fresh
+By default it selects the remote default branch. Use `--branch <name>` to
+select another pushed branch. If you supply `--commit`, the SHA must still
+be the selected branch’s tip. A moving branch requires a fresh
 preview. Local edits do not supply the release notes.
 
 The output includes the candidate SHA, a comparison with GitHub's latest
 published stable release, the public release body and any queued guide edits.
+For a non-default branch, the comparison uses its previous reachable release.
 Expected downloads are estimates from that release's uploaded assets. Archive
 names containing `_X.Y.Z_` use the candidate version in the estimate. Confirm
 downloads against the candidate's packaging recipe when the target matrix,
@@ -63,8 +65,23 @@ To release the current tip of the default branch on `origin`, run:
 release start v1.2.0
 ```
 
-The CLI resolves the branch once and dispatches that exact SHA. To release a
-commit you already previewed, use the pinned command printed by the preview:
+For a fix to an older release, push the fix and its pending notes on a branch
+based on the latest patch in that release line. For example, if `v1.3.0` is
+already out and `v1.2.3` is the last 1.2 release, preview the fix with:
+
+```sh
+release preview v1.2.4 --branch fix-timeout
+```
+
+Any pushed branch name works. Keep the branch until publication finishes.
+An older version requires an explicitly selected non-default branch. Its
+history must include the latest stable patch in the requested major/minor
+line and exclude newer published versions. The newer stable release keeps
+its GitHub Latest designation. Every forward release must include the current stable tag. If a hotfix
+becomes Latest, merge it back before the next default-branch release.
+
+To release the exact commit you previewed, use the pinned command printed by
+the preview:
 
 ```sh
 release start v1.2.0 --commit <reviewed-default-branch-sha>
@@ -74,31 +91,37 @@ Preview and start both reject a version that already has a Git tag or GitHub rel
 In a module that declares the tool, preview prints a pinned `go tool release start` command.
 The start command checks the public notes and dispatches
 `.github/workflows/release-start.yml` on the remote default branch. The workflow
-receives two string inputs, `version` and `commit`. Open the returned run URL to
+receives `version`, `commit` and, for a non-default branch, `branch`. Open the returned run URL to
 follow the checks and publication. If dispatch fails or the connection drops,
 check the repository’s Actions runs before starting another one.
 
 To check release readiness on its own, run `release check-ci vX.Y.Z --commit
-<SHA> --require-ci <workflow>`. It verifies the default-branch tip, notes, module
-path and CI without creating the local Git objects used for packaging.
+<SHA> --require-ci <workflow>`. Pass the same `--branch` when checking a fix.
+It verifies the selected tip, notes, module path and CI without creating the local Git objects used for packaging.
 
 ## Adopt the module workflow
 
 Use [this repository’s workflow](.github/workflows/release-start.yml) as an example.
 Run the tool from the trusted workflow checkout. Grant the publishing job
 `actions: read` and `contents: write` and allow its identity to update the
-default branch. Set `GH_TOKEN` for the tool and provide the product’s push
+selected branch. Set `GH_TOKEN` for the tool and provide the product’s push
 CI workflow filename.
 
+Add the optional string dispatch input `branch`
+and set `RELEASE_BRANCH` to `${{ inputs.branch || github.event.repository.default_branch }}`.
+The required CI workflow must run on pushes to that branch. Keep the release
+workflow, publisher and any steps with signing credentials on the trusted
+default-branch checkout.
+
 ```sh
-release publish-module "$VERSION" --commit "$COMMIT" --require-ci check.yml
+release publish-module "$VERSION" --branch "$RELEASE_BRANCH" --commit "$COMMIT" --require-ci check.yml
 ```
 
-The tool checks the root module path and allows a minute for the default branch’s
+The tool checks the root module path and allows a minute for the selected branch’s
 push CI run to appear on the reviewed commit. Once visible, the run has up to an
 hour to succeed. It creates a child named `Release vX.Y.Z`
 that changes only `RELEASE_NOTES.md`, retaining its title. It pushes that
-child only if the default branch still points at the reviewed commit. GitHub
+child only if the selected branch still points at the reviewed commit. GitHub
 publishes the tag on the child using the public notes from its parent. The
 website checklist remains accessible after publication:
 
@@ -115,7 +138,7 @@ packaging clone. Pass that SHA to the product’s build recipe so it can tag
 the child privately and stamp the binaries before signing.
 
 ```sh
-release_sha=$(go tool release prepare "$VERSION" --commit "$COMMIT" --require-ci test.yml)
+release_sha=$(go tool release prepare "$VERSION" --branch "$RELEASE_BRANCH" --commit "$COMMIT" --require-ci test.yml)
 scripts/package_release.sh "$VERSION" "$release_sha" "$RUNNER_TEMP/archives"
 echo "release_sha=$release_sha" >> "$GITHUB_OUTPUT"
 ```
@@ -127,7 +150,7 @@ portable basenames with ASCII letters, digits, underscores, hyphens and
 single dots between components.
 
 ```sh
-go tool release publish-assets "$VERSION" --commit "$COMMIT" \
+go tool release publish-assets "$VERSION" --branch "$RELEASE_BRANCH" --commit "$COMMIT" \
   --release-commit "$RELEASE_SHA" --require-ci test.yml --assets dist
 ```
 
@@ -148,11 +171,3 @@ drafts, tags or uploaded assets require maintainer intervention.
 Record user-visible changes in `RELEASE_NOTES.md`. Preview the chosen version
 and run the printed start command. The workflow uses this checkout’s publisher
 to create and publish the cleanup commit.
-
-## Development
-
-Run `make verify` to check the pending notes and lint Go and GitHub Actions. Run `make test` for the CLI tests.
-The first lint run uses the golangci-lint tool pinned in `go.mod` to build
-the checker with `go tool golangci-lint custom`. The checker includes the
-`methodfilecheck` and `commentcheck` plugins and is cached under `.cache/`.
-Use `make fix` to apply formatting and automatic lint fixes.

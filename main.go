@@ -21,7 +21,7 @@ import (
 	"golang.org/x/mod/semver"
 )
 
-const usage = "usage: release check\n       release preview vX.Y.Z [--commit FULL_SHA]\n       release start vX.Y.Z [--commit FULL_SHA]\n       release prepare vX.Y.Z --commit FULL_SHA --require-ci WORKFLOW\n       release publish-module vX.Y.Z --commit FULL_SHA --require-ci WORKFLOW\n       release publish-assets vX.Y.Z --commit FULL_SHA --release-commit RELEASE_SHA --require-ci WORKFLOW --assets DIR\n       release check-ci vX.Y.Z --commit FULL_SHA --require-ci WORKFLOW"
+const usage = "usage: release check\n       release preview vX.Y.Z [--branch BRANCH] [--commit FULL_SHA]\n       release start vX.Y.Z [--branch BRANCH] [--commit FULL_SHA]\n       release prepare vX.Y.Z [--branch BRANCH] --commit FULL_SHA --require-ci WORKFLOW\n       release publish-module vX.Y.Z [--branch BRANCH] --commit FULL_SHA --require-ci WORKFLOW\n       release publish-assets vX.Y.Z [--branch BRANCH] --commit FULL_SHA --release-commit RELEASE_SHA --require-ci WORKFLOW --assets DIR\n       release check-ci vX.Y.Z [--branch BRANCH] --commit FULL_SHA --require-ci WORKFLOW"
 
 var fullSHA = regexp.MustCompile("^[0-9a-fA-F]{40}$")
 
@@ -59,8 +59,16 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	}
 	flags := flag.NewFlagSet(action, flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
-	var commit, workflow, dir, built string
-	flags.Func("commit", "reviewed default-branch commit", func(s string) error {
+	var commit, workflow, dir, built, selected string
+	flags.Func("branch", "published branch containing the reviewed fix", func(s string) error {
+		name, err := output(ctx, "git", "check-ref-format", "--branch", s)
+		if err != nil || strings.TrimSuffix(string(name), "\n") != s {
+			return fmt.Errorf("expected a literal short Git branch name, got %q", s)
+		}
+		selected = s
+		return nil
+	})
+	flags.Func("commit", "reviewed branch tip", func(s string) error {
 		if !fullSHA.MatchString(s) {
 			return errors.New("expected a full 40-digit hexadecimal SHA")
 		}
@@ -112,13 +120,17 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 		return fmt.Errorf("invalid GitHub repository path %q", u.Path)
 	}
 	repo.repositoryID = repositoryID{host: u.Hostname(), owner: owner, name: name}
+	repo.releaseBranch = repo.DefaultBranchRef.Name
+	if selected != "" {
+		repo.releaseBranch = selected
+	}
 	if !publishing {
-		tip, err := repo.defaultTip(ctx)
+		tip, err := repo.branchTip(ctx)
 		if err != nil {
 			return err
 		}
 		if commit != "" && commit != tip {
-			return fmt.Errorf("selected commit %s is not the default branch tip %s; preview again", commit, tip)
+			return fmt.Errorf("selected commit %s is not the tip of %s (%s); preview again", commit, repo.releaseBranch, tip)
 		}
 		commit = tip
 	}
@@ -135,10 +147,13 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	if action == "preview" || publishing {
-		if err := repo.appendChangelog(ctx, c); err != nil {
+	if action == "preview" || publishing || repo.LatestRelease != nil || repo.releaseBranch != repo.DefaultBranchRef.Name {
+		if err := repo.checkReleaseHistory(ctx, c); err != nil {
 			return err
 		}
+	}
+	if !publishing && c.branchErr != nil {
+		return c.branchErr
 	}
 	switch action {
 	case "start":
@@ -189,9 +204,11 @@ type branch struct {
 type candidate struct {
 	releaseNotes
 
-	version    string
-	sha        string // Reviewed parent, source of notes and push CI.
-	releaseSHA string // Notes-only child used for the build and public tag.
+	previousTag string // Highest lower published version in the reviewed history.
+	branchErr   error  // Blocks a fresh cleanup push; an already pushed cleanup can be resumed.
+	version     string
+	sha         string // Reviewed parent, source of notes and push CI.
+	releaseSHA  string // Notes-only child used for the build and public tag.
 }
 
 type repository struct {
@@ -200,10 +217,16 @@ type repository struct {
 	URL              string       `json:"url"`
 	DefaultBranchRef branch       `json:"defaultBranchRef"`
 	LatestRelease    *releaseInfo `json:"latestRelease"`
+
+	releaseBranch string
 }
 
-func (r *repository) defaultTip(ctx context.Context) (string, error) {
-	ref := r.DefaultBranchRef.Name
+func (r *repository) isBackport(version string) bool {
+	return r.LatestRelease != nil && semver.Compare(version, r.LatestRelease.TagName) < 0
+}
+
+func (r *repository) branchTip(ctx context.Context) (string, error) {
+	ref := r.releaseBranch
 	if ref == "" {
 		return "", errors.New("the remote repository has no default branch")
 	}
@@ -257,9 +280,9 @@ func (r *repository) candidate(ctx context.Context, version, sha string) (*candi
 	return &candidate{version: version, sha: sha, releaseNotes: notes}, nil
 }
 
-// appendChangelog compares published versions on the reviewed parent's history.
+// checkReleaseHistory validates the proposed version and selects the changelog base.
 // Later releases on top of the cleanup commit cannot become the base on a retry.
-func (r *repository) appendChangelog(ctx context.Context, c *candidate) error {
+func (r *repository) checkReleaseHistory(ctx context.Context, c *candidate) error {
 	data, err := output(ctx, "gh", "api", "--hostname", r.host, "--paginate",
 		r.api()+"/releases?per_page=100", "--jq", ".[] | select(.draft == false) | .tag_name")
 	if err != nil {
@@ -267,36 +290,95 @@ func (r *repository) appendChangelog(ctx context.Context, c *candidate) error {
 	}
 	tags := strings.Fields(string(data))
 	semver.Sort(tags)
-	for _, tag := range slices.Backward(tags) {
-		if semver.Canonical(tag) != tag || semver.Compare(tag, c.version) >= 0 {
-			continue
-		}
-		base := tag + "..."
-		data, err := output(ctx, "gh", "api", "--hostname", r.host,
-			r.api()+"/compare/"+base+c.sha+"?per_page=1", "--jq", ".status")
-		if err != nil {
-			return fmt.Errorf("compare %s to reviewed commit %s: %w", tag, c.sha, err)
-		}
-		switch status := strings.TrimSpace(string(data)); status {
-		case "ahead", "identical":
-			c.body = fmt.Appendf(nil, "%s\n\n[Full Changelog](%s/compare/%s%s)", c.body, r.URL, base, c.version)
-			return nil
-		case "behind", "diverged":
-			continue
-		default:
-			return fmt.Errorf("unexpected comparison status for %s and %s: %q", tag, c.sha, status)
+	backport := r.isBackport(c.version)
+	sideBranch := r.releaseBranch != r.DefaultBranchRef.Name
+	if backport && !sideBranch {
+		c.branchErr = fmt.Errorf("%s is older than the latest stable release %s; select the branch containing the backport with --branch", c.version, r.LatestRelease.TagName)
+	}
+	// Select the required ancestor separately from the changelog base, which
+	// may be a prerelease. Newer releases must include the current stable
+	// version; a backport follows the latest stable patch on its own line.
+	requiredBase := ""
+	if r.LatestRelease != nil && (sideBranch || !backport) && semver.Canonical(r.LatestRelease.TagName) == r.LatestRelease.TagName {
+		requiredBase = r.LatestRelease.TagName
+		if backport {
+			line := semver.MajorMinor(c.version)
+			requiredBase = ""
+			for _, tag := range slices.Backward(tags) {
+				if tag != c.version && semver.Canonical(tag) == tag && semver.MajorMinor(tag) == line && semver.Prerelease(tag) == "" {
+					requiredBase = tag
+					break
+				}
+			}
+			if requiredBase == "" {
+				c.branchErr = fmt.Errorf("no published stable release on the %s line to patch", line)
+			} else if semver.Compare(requiredBase, c.version) > 0 {
+				c.branchErr = fmt.Errorf("%s already has a newer patch %s", line, requiredBase)
+			}
 		}
 	}
+	baseIncluded := false
+	for _, tag := range slices.Backward(tags) {
+		if semver.Canonical(tag) != tag || tag == c.version {
+			continue
+		}
+		newer := semver.Compare(tag, c.version) > 0
+		if (newer && !sideBranch) || (c.previousTag != "" && tag != requiredBase) {
+			continue
+		}
+		included, err := r.containsTag(ctx, c.sha, tag)
+		if err != nil {
+			return err
+		}
+		if included {
+			if tag == requiredBase {
+				baseIncluded = true
+			}
+			if newer {
+				c.branchErr = fmt.Errorf("branch %s already contains %s, newer than requested %s", r.releaseBranch, tag, c.version)
+			} else if c.previousTag == "" {
+				c.previousTag = tag
+				c.body = fmt.Appendf(nil, "%s\n\n[Full Changelog](%s/compare/%s...%s)", c.body, r.URL, tag, c.version)
+			}
+		}
+	}
+	if requiredBase != "" && requiredBase != c.version && !baseIncluded && c.branchErr == nil {
+		c.branchErr = fmt.Errorf("branch %s must include %s to release %s", r.releaseBranch, requiredBase, c.version)
+	}
 	return nil
+}
+
+func (r *repository) containsTag(ctx context.Context, sha, tag string) (bool, error) {
+	data, err := output(ctx, "gh", "api", "--hostname", r.host,
+		r.api()+"/compare/"+tag+"..."+sha+"?per_page=1", "--jq", ".status")
+	if err != nil {
+		return false, fmt.Errorf("compare %s to reviewed commit %s: %w", tag, sha, err)
+	}
+	switch status := strings.TrimSpace(string(data)); status {
+	case "ahead", "identical":
+		return true, nil
+	case "behind", "diverged":
+		return false, nil
+	default:
+		return false, fmt.Errorf("unexpected comparison status for %s and %s: %q", tag, sha, status)
+	}
 }
 
 func (r *repository) preview(ctx context.Context, out io.Writer, c *candidate) error {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Release     %s %s\nCommit      %s\n", r.URL, c.version, c.sha)
-	if r.LatestRelease == nil {
+	tag := ""
+	baseline := "GitHub latest stable release"
+	if r.releaseBranch != r.DefaultBranchRef.Name {
+		fmt.Fprintf(&b, "Branch      %s\n", r.releaseBranch)
+		tag = c.previousTag
+		baseline = "previous release on this branch"
+	} else if r.LatestRelease != nil {
+		tag = r.LatestRelease.TagName
+	}
+	if tag == "" {
 		b.WriteString("Previous    no published stable release\nDownloads   unknown (no stable release baseline)\n")
 	} else {
-		tag := r.LatestRelease.TagName
 		data, err := output(ctx, "gh", "release", "view", "--repo", r.URL, "--json", "assets", "--jq", "[.assets[].name]", "--", tag)
 		if err != nil {
 			return fmt.Errorf("read assets for %s: %w", tag, err)
@@ -305,7 +387,7 @@ func (r *repository) preview(ctx context.Context, out io.Writer, c *candidate) e
 		if err := json.Unmarshal(data, &assets); err != nil {
 			return fmt.Errorf("read asset names: %w", err)
 		}
-		fmt.Fprintf(&b, "Previous    %s (GitHub latest stable release)\nCompare     %s/compare/%s...%s\n", tag, r.URL, url.PathEscape(tag), c.sha)
+		fmt.Fprintf(&b, "Previous    %s (%s)\nCompare     %s/compare/%s...%s\n", tag, baseline, r.URL, url.PathEscape(tag), c.sha)
 		fmt.Fprintf(&b, "\nExpected downloads (estimated from %s)\n", tag)
 		if len(assets) == 0 {
 			b.WriteString("  No uploaded assets in that release.\n")
@@ -334,17 +416,24 @@ func (r *repository) preview(ctx context.Context, out io.Writer, c *candidate) e
 			}
 		}
 	}
-	fmt.Fprintf(&b, "\nStart command\n  %s start %s --commit %s\n", command, c.version, c.sha)
+	fmt.Fprintf(&b, "\nStart command\n  %s start %s --commit %s", command, c.version, c.sha)
+	if r.releaseBranch != r.DefaultBranchRef.Name {
+		fmt.Fprintf(&b, " --branch '%s'", strings.ReplaceAll(r.releaseBranch, "'", "'\\''"))
+	}
+	b.WriteByte('\n')
 	_, err = io.WriteString(out, b.String())
 	return err
 }
 
 func (r *repository) start(ctx context.Context, out io.Writer, c *candidate) error {
 	const workflow = "release-start.yml"
-	data, err := output(ctx, "gh", "api", "--hostname", r.host, "--method", "POST",
-		"-H", "X-GitHub-Api-Version: 2026-03-10", r.api()+"/actions/workflows/"+workflow+"/dispatches",
-		"-f", "ref="+r.DefaultBranchRef.Name, "-f", "inputs[version]="+c.version, "-f", "inputs[commit]="+c.sha,
-		"--jq", ".html_url // empty")
+	args := []string{"api", "--hostname", r.host, "--method", "POST",
+		"-H", "X-GitHub-Api-Version: 2026-03-10", r.api() + "/actions/workflows/" + workflow + "/dispatches",
+		"-f", "ref=" + r.DefaultBranchRef.Name, "-f", "inputs[version]=" + c.version, "-f", "inputs[commit]=" + c.sha}
+	if r.releaseBranch != r.DefaultBranchRef.Name {
+		args = append(args, "-f", "inputs[branch]="+r.releaseBranch)
+	}
+	data, err := output(ctx, "gh", append(args, "--jq", ".html_url // empty")...)
 	if err != nil {
 		return fmt.Errorf("dispatch %s: %w; check %s/actions before retrying", workflow, err, r.URL)
 	}

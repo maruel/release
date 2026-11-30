@@ -87,6 +87,12 @@ func TestGitRepository(t *testing.T) {
 		}
 		commitGit(t, clone, "cat-file", "-e", sha+"^{commit}")
 	})
+	t.Run("rejects deleted branch with a matching ref suffix", func(t *testing.T) {
+		commitGit(t, src, "push", "-q", bare, sha+":refs/heads/other/refs/heads/removed")
+		if err := repo.advanceRelease(t.Context(), &c, "removed"); err == nil {
+			t.Fatal("accepted a different branch as proof of cleanup")
+		}
+	})
 	t.Run("rejects replacing a newer branch tip", func(t *testing.T) {
 		commitGit(t, src, "commit", "-qm", "New notes while building")
 		moved := commitGit(t, src, "rev-parse", "HEAD")

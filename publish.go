@@ -36,7 +36,7 @@ func (m *publisher) publish(ctx context.Context, out io.Writer, workflow string)
 		if err := m.requireCI(ctx, workflow); err != nil {
 			return err
 		}
-		if err := gitRepository(m.repo.URL).advanceRelease(ctx, m.candidate, m.repo.DefaultBranchRef.Name); err != nil {
+		if err := gitRepository(m.repo.URL).advanceRelease(ctx, m.candidate, m.repo.releaseBranch); err != nil {
 			return err
 		}
 		if m.assets != nil && state.release == nil {
@@ -107,7 +107,7 @@ func (m *publisher) write(ctx context.Context, existing *githubRelease, draft bo
 	}
 	if !draft {
 		latest := "legacy"
-		if m.repo.LatestRelease != nil && semver.Compare(m.version, m.repo.LatestRelease.TagName) < 0 {
+		if m.repo.isBackport(m.version) {
 			latest = "false"
 		}
 		payload["make_latest"] = latest
@@ -136,7 +136,7 @@ func (m *publisher) requireCI(ctx context.Context, workflow string) error {
 		return fmt.Errorf("version %s requires module %s; candidate declares %q", m.version, want, got)
 	}
 
-	path := r.api() + "/actions/workflows/" + url.PathEscape(workflow) + "/runs?event=push&branch=" + url.QueryEscape(r.DefaultBranchRef.Name) + "&head_sha=" + m.sha + "&per_page=1"
+	path := r.api() + "/actions/workflows/" + url.PathEscape(workflow) + "/runs?event=push&branch=" + url.QueryEscape(r.releaseBranch) + "&head_sha=" + m.sha + "&per_page=1"
 	deadline := time.Now().Add(time.Minute)
 	var seen bool
 	var waitingURL string
@@ -186,7 +186,7 @@ func (m *publisher) requireCI(ctx context.Context, workflow string) error {
 	if seen {
 		return fmt.Errorf("waiting for %s push CI at %s (%s): %w", workflow, m.sha, waitingURL, context.DeadlineExceeded)
 	}
-	return fmt.Errorf("no %s push CI run for %s on %s: %w", workflow, m.sha, r.DefaultBranchRef.Name, context.DeadlineExceeded)
+	return fmt.Errorf("no %s push CI run for %s on %s: %w", workflow, m.sha, r.releaseBranch, context.DeadlineExceeded)
 }
 
 func (m *publisher) lookup(ctx context.Context) (*releaseState, error) {
