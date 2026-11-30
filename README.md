@@ -58,7 +58,8 @@ check the repository’s Actions runs before starting another one.
 
 ## Adopt the module workflow
 
-The first consumer is genai. Put the workflow on the product’s default branch
+Use [this repository’s workflow](.github/workflows/release-start.yml) as an example.
+Put the workflow on the product’s default branch
 and give the caller permission to dispatch Actions. Pin the release tool to a
 published commit. Run the candidate’s checks in a job with read-only access.
 After it succeeds, a separate job with `contents: write` runs the pinned tool
@@ -76,6 +77,13 @@ status, empty asset list and tag target. Rerunning the workflow recognizes a
 matching release and can finish a matching draft. Resolve any conflicting tag,
 draft or public release before retrying. Products with binary downloads need a
 workflow that also builds and verifies their assets.
+
+## Releasing this CLI
+
+Record user-visible changes in `RELEASE_NOTES.md` as they land. To cut a release,
+preview the chosen version and run the printed start command. The workflow uses
+a pinned, previously published revision of this CLI. After publication, clear
+the shipped entries and retain any newer notes.
 
 ## Development
 
