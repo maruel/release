@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +15,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 )
 
 const (
@@ -103,6 +106,10 @@ func repoStep(latest string) ghStep {
 
 func tipStep(sha string) ghStep {
 	return ghStep{Args: []string{api + "/commits/refs%2Fheads%2Ftrunk"}, Output: sha}
+}
+
+func versionStep(version, response string) ghStep {
+	return ghStep{Args: []string{"graphql", "version=" + version, "ref=refs/tags/" + version}, Output: response}
 }
 
 func notesStep(sha, content string) ghStep {
@@ -202,7 +209,7 @@ func TestRun(t *testing.T) {
 		calls = slices.Insert(calls, 1, tipStep(f.parent))
 		calls = append(calls,
 			ghStep{Args: []string{api + "/contents/go.mod?ref=" + f.parent}, Output: "module github.com/example/product"},
-			ghStep{Args: []string{api + "/actions/workflows/check.yml/runs?event=push&head_sha=" + f.parent + "&per_page=1"}, Output: `{"status":"completed","conclusion":"success"}`},
+			ghStep{Args: []string{api + "/actions/workflows/check.yml/runs?event=push&branch=trunk&head_sha=" + f.parent + "&per_page=1"}, Output: `{"status":"completed","conclusion":"success"}`},
 		)
 		out, err := runWithGH(t, []string{"prepare", version, "--commit", f.parent, "--require-ci", "check.yml"}, calls...)
 		if err != nil {
@@ -222,32 +229,61 @@ func TestRun(t *testing.T) {
 	const version = "v1.0.0"
 	const runURL = repoURL + "/actions/runs/254"
 	repo := repoStep("null")
-	pinned := []ghStep{repo, tipStep(historySHA), notesStep(historySHA, notes)}
+	candidate := []ghStep{repo, tipStep(historySHA), notesStep(historySHA, notes)}
+	free := versionStep(version, "{}")
+	pinned := slices.Insert(slices.Clone(candidate), 2, free)
 	dispatch := ghStep{Args: []string{"api", "--hostname", "github.com", "--method", "POST", "-H", "X-GitHub-Api-Version: 2026-03-10", api + "/actions/workflows/release-start.yml/dispatches", "-f", "ref=trunk", "-f", "inputs[version]=" + version, "-f", "inputs[commit]=" + historySHA, "--jq", ".html_url // empty"}, Output: runURL}
 	start := []string{"start", version, "--commit", historySHA}
 	t.Run("check-ci", func(t *testing.T) {
 		args := []string{"check-ci", version, "--commit", historySHA, "--require-ci", "test.yml"}
 		module := ghStep{Args: []string{api + "/contents/go.mod?ref=" + historySHA}, Output: "module github.com/example/product"}
-		ci := ghStep{Args: []string{api + "/actions/workflows/test.yml/runs?event=push&head_sha=" + historySHA + "&per_page=1"}, Output: `{"status":"completed","conclusion":"success"}`}
+		ci := ghStep{Args: []string{api + "/actions/workflows/test.yml/runs?event=push&branch=trunk&head_sha=" + historySHA + "&per_page=1"}, Output: `{"status":"completed","conclusion":"success"}`}
+		missing := ci
+		missing.Output = ""
+		queued := ci
+		queued.Output = `{"status":"queued","html_url":"https://example.com/run"}`
 		t.Run("valid", func(t *testing.T) {
-			out, err := runWithGH(t, args, append(slices.Clone(pinned), module, ci)...)
-			if err != nil || out != "" {
-				t.Fatalf("got %q, %v", out, err)
-			}
+			t.Run("completed", func(t *testing.T) {
+				out, err := runWithGH(t, args, append(slices.Clone(candidate), module, ci)...)
+				if err != nil || out != "" {
+					t.Fatalf("got %q, %v", out, err)
+				}
+			})
+			t.Run("newly pushed workflow appears", func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					got, err := runWithGH(t, args, append(slices.Clone(candidate), module, missing, queued, ci)...)
+					if err != nil || got != "" {
+						t.Fatalf("got %q, %v", got, err)
+					}
+				})
+			})
 		})
 		t.Run("error", func(t *testing.T) {
-			missing := ci
-			missing.Output = ""
-			out, err := runWithGH(t, args, append(slices.Clone(pinned), module, missing)...)
-			if err == nil || !strings.Contains(err.Error(), "no test.yml push CI run") || out != "" {
-				t.Fatalf("got %q, %v", out, err)
+			for _, tc := range []struct {
+				name     string
+				polls    []ghStep
+				duration time.Duration
+			}{
+				{"missing after one minute", slices.Repeat([]ghStep{missing}, 6), time.Minute},
+				{"queued for one hour after discovery", append([]ghStep{missing}, slices.Repeat([]ghStep{queued}, 360)...), 10*time.Second + time.Hour},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					synctest.Test(t, func(t *testing.T) {
+						since := time.Now()
+						steps := append(slices.Clone(candidate), module)
+						out, err := runWithGH(t, args, append(steps, tc.polls...)...)
+						if !errors.Is(err, context.DeadlineExceeded) || out != "" || time.Since(since) != tc.duration {
+							t.Fatalf("got %q, %v after %v", out, err, time.Since(since))
+						}
+					})
+				})
 			}
 		})
 	})
 	t.Run("valid", func(t *testing.T) {
 		t.Run("dispatch remote default branch tip", func(t *testing.T) {
 			commit := tipStep(historySHA)
-			got, err := runWithGH(t, []string{"start", version}, repo, commit, notesStep(historySHA, notes), dispatch)
+			got, err := runWithGH(t, []string{"start", version}, repo, commit, free, notesStep(historySHA, notes), dispatch)
 			if err != nil || got != runURL+"\n" {
 				t.Fatalf("got %q, %v; want %q", got, err, runURL)
 			}
@@ -258,14 +294,24 @@ func TestRun(t *testing.T) {
 				t.Fatalf("got %q, %v; want %q", got, err, runURL)
 			}
 		})
+		t.Run("preview a module with a pinned tool", func(t *testing.T) {
+			if err := os.WriteFile("go.mod", []byte("module example.com/product\n\ntool (\n github.com/maruel/release\n)\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Remove("go.mod") })
+			got, err := runWithGH(t, []string{"preview", version}, pinned...)
+			if err != nil || !strings.HasSuffix(got, "\nStart command\n  go tool release start "+version+" --commit "+historySHA+"\n") {
+				t.Fatalf("got %q, %v", got, err)
+			}
+		})
 		for _, tc := range []struct {
 			name  string
 			args  []string
 			sha   string
 			steps []ghStep
 		}{
-			{"first release on remote default", []string{"preview", version}, defaultSHA, []ghStep{repo, tipStep(defaultSHA), notesStep(defaultSHA, firstNotes)}},
-			{"explicit default-branch tip", []string{"preview", "v1.0.0-rc.1", "--commit", historySHA}, historySHA, []ghStep{repo, tipStep(historySHA), notesStep(historySHA, firstNotes)}},
+			{"first release on remote default", []string{"preview", version}, defaultSHA, []ghStep{repo, tipStep(defaultSHA), free, notesStep(defaultSHA, firstNotes)}},
+			{"explicit default-branch tip", []string{"preview", "v1.0.0-rc.1", "--commit", historySHA}, historySHA, []ghStep{repo, tipStep(historySHA), versionStep("v1.0.0-rc.1", "{}"), notesStep(historySHA, firstNotes)}},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				got, err := runWithGH(t, tc.args, tc.steps...)
@@ -309,13 +355,16 @@ Start command
 			{"missing publish commit", []string{"publish-module", version}, nil, "requires --commit"},
 			{"empty version", []string{"preview", ""}, nil, "expected a full semantic version"},
 			{"build metadata", []string{"preview", "v1.0.0+local"}, nil, "expected a full semantic version"},
+			{"tag without a release", []string{"preview", version}, []ghStep{repo, tipStep(historySHA), versionStep(version, `{"kind":"Tag","oid":"`+defaultSHA+`"}`)}, "already has a tag or release"},
+			{"draft without a tag", start, []ghStep{repo, tipStep(historySHA), versionStep(version, `{"id":42}`)}, "already has a tag or release"},
+			{"published release", start, []ghStep{repo, tipStep(historySHA), versionStep(version, `{"id":42,"kind":"Commit","oid":"`+defaultSHA+`"}`)}, "already has a tag or release"},
 			{"stale preview", []string{"preview", version, "--commit", foreignSHA}, []ghStep{repo, tipStep(defaultSHA)}, "not the default branch tip"},
 			{"stale start", start, []ghStep{repo, tipStep(defaultSHA)}, "not the default branch tip"},
 			{"stale build", []string{"prepare", version, "--commit", historySHA, "--require-ci", "ci.yml"}, []ghStep{repo, tipStep(defaultSHA)}, "not the default branch tip"},
 			{"workflow unavailable", start, append(slices.Clone(pinned), failedDispatch), "before retrying"},
 			{"dispatch response lost", start, append(slices.Clone(pinned), noURL), "before retrying"},
-			{"title-only release", start, []ghStep{repo, tipStep(historySHA), notesStep(historySHA, "# Pending release notes\n")}, "add public release notes"},
-			{"empty public notes", start, []ghStep{repo, tipStep(historySHA), notesStep(historySHA, "# Pending release notes\n\n## Documentation updates\n- Guide only.")}, "add public release notes"},
+			{"title-only release", start, []ghStep{repo, tipStep(historySHA), free, notesStep(historySHA, "# Pending release notes\n")}, "add public release notes"},
+			{"empty public notes", start, []ghStep{repo, tipStep(historySHA), free, notesStep(historySHA, "# Pending release notes\n\n## Documentation updates\n- Guide only.")}, "add public release notes"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				got, err := runWithGH(t, tc.args, tc.steps...)

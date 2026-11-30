@@ -17,6 +17,7 @@ import (
 	"strings"
 	"syscall"
 
+	"golang.org/x/mod/modfile"
 	"golang.org/x/mod/semver"
 )
 
@@ -121,6 +122,15 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 		}
 		commit = tip
 	}
+	if action == "preview" || action == "start" {
+		found, err := repo.lookupVersion(ctx, version)
+		if err != nil {
+			return err
+		}
+		if found.ID != 0 || found.Kind != "" {
+			return fmt.Errorf("%s already has a tag or release on %s; choose an unused version", version, repo.URL)
+		}
+	}
 	c, err := repo.candidate(ctx, version, commit)
 	if err != nil {
 		return err
@@ -157,6 +167,10 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	default:
 		return repo.preview(ctx, out, c)
 	}
+}
+
+type moduleTools struct {
+	Tool []modfile.Tool `json:"Tool"`
 }
 
 type releaseInfo struct {
@@ -197,6 +211,29 @@ func (r *repository) defaultTip(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("unexpected commit %q for %s", sha, ref)
 	}
 	return sha, nil
+}
+
+func (r *repository) lookupVersion(ctx context.Context, version string) (*releaseLookup, error) {
+	// Like gh release view, use GraphQL to include drafts with a pending tag.
+	// https://github.com/cli/cli/issues/6599
+	const query = `query($owner: String!, $name: String!, $version: String!, $ref: String!) {
+	  repository(owner: $owner, name: $name) {
+	    release(tagName: $version) { databaseId }
+	    ref(qualifiedName: $ref) { target { __typename oid } }
+	  }
+	}`
+	data, err := output(ctx, "gh", "api", "graphql", "--hostname", r.host,
+		"-f", "query="+query, "-f", "owner="+r.owner, "-f", "name="+r.name,
+		"-f", "version="+version, "-f", "ref=refs/tags/"+version,
+		"--jq", `.data.repository // error("repository unavailable") | {id: .release.databaseId, kind: .ref.target.__typename, oid: .ref.target.oid}`)
+	if err != nil {
+		return nil, fmt.Errorf("look up release and tag %s: %w", version, err)
+	}
+	var found releaseLookup
+	if err := json.Unmarshal(data, &found); err != nil {
+		return nil, err
+	}
+	return &found, nil
 }
 
 func (r *repository) candidate(ctx context.Context, version, sha string) (*candidate, error) {
@@ -246,8 +283,21 @@ func (r *repository) preview(ctx context.Context, out io.Writer, c *candidate) e
 	if len(c.docs) != 0 {
 		fmt.Fprintf(&b, "\nQueued documentation updates\n\n%s\n", c.docs)
 	}
-	fmt.Fprintf(&b, "\nStart command\n  release start %s --commit %s\n", c.version, c.sha)
-	_, err := io.WriteString(out, b.String())
+	command := "release"
+	// go mod edit -json reads the caller's module even from a subdirectory.
+	// A standalone installation also works outside a module or without Go.
+	data, err := exec.CommandContext(ctx, "go", "mod", "edit", "-json").Output()
+	var local moduleTools
+	if err == nil && json.Unmarshal(data, &local) == nil {
+		for _, tool := range local.Tool {
+			if tool.Path == "github.com/maruel/release" {
+				command = "go tool release"
+				break
+			}
+		}
+	}
+	fmt.Fprintf(&b, "\nStart command\n  %s start %s --commit %s\n", command, c.version, c.sha)
+	_, err = io.WriteString(out, b.String())
 	return err
 }
 

@@ -136,63 +136,63 @@ func (m *publisher) requireCI(ctx context.Context, workflow string) error {
 		return fmt.Errorf("version %s requires module %s; candidate declares %q", m.version, want, got)
 	}
 
-	path := r.api() + "/actions/workflows/" + url.PathEscape(workflow) + "/runs?event=push&head_sha=" + m.sha + "&per_page=1"
-	ctx, cancel := context.WithTimeout(ctx, time.Hour)
-	defer cancel()
+	path := r.api() + "/actions/workflows/" + url.PathEscape(workflow) + "/runs?event=push&branch=" + url.QueryEscape(r.DefaultBranchRef.Name) + "&head_sha=" + m.sha + "&per_page=1"
+	deadline := time.Now().Add(time.Minute)
+	var seen bool
 	var waitingURL string
-	for {
-		data, err := output(ctx, "gh", "api", "--hostname", r.host, path, "--jq", ".workflow_runs[0] // empty")
+	for time.Now().Before(deadline) {
+		// Bound the API call as well as the time between polls.
+		pollCtx, cancel := context.WithDeadline(ctx, deadline)
+		data, err := output(pollCtx, "gh", "api", "--hostname", r.host, path, "--jq", ".workflow_runs[0] // empty")
+		cause := pollCtx.Err()
+		cancel()
 		if err != nil {
-			return fmt.Errorf("look up %s push CI at %s: %w", workflow, m.sha, err)
+			return fmt.Errorf("look up %s push CI at %s: %w", workflow, m.sha, errors.Join(err, cause))
 		}
-		var run ciRun
 		if len(bytes.TrimSpace(data)) == 0 {
-			return fmt.Errorf("no %s push CI run for %s", workflow, m.sha)
+			if seen {
+				return fmt.Errorf("%s push CI run disappeared for %s: %s", workflow, m.sha, waitingURL)
+			}
+		} else {
+			var run ciRun
+			if err := json.Unmarshal(data, &run); err != nil {
+				return fmt.Errorf("read %s push CI run: %w", workflow, err)
+			}
+			switch run.Status {
+			case "completed":
+				if run.Conclusion != "success" {
+					return fmt.Errorf("%s push CI at %s concluded %q: %s", workflow, m.sha, run.Conclusion, run.URL)
+				}
+				return nil
+			case "requested", "queued", "waiting", "pending", "in_progress":
+				if !seen {
+					deadline = time.Now().Add(time.Hour)
+					seen = true
+				}
+				if run.URL != waitingURL {
+					fmt.Fprintln(os.Stderr, "Waiting for", workflow, run.URL)
+					waitingURL = run.URL
+				}
+			default:
+				return fmt.Errorf("unexpected %s push CI status %q: %s", workflow, run.Status, run.URL)
+			}
 		}
-		if err := json.Unmarshal(data, &run); err != nil {
-			return fmt.Errorf("read %s push CI run: %w", workflow, err)
-		}
-		switch run.Status {
-		case "completed":
-			if run.Conclusion != "success" {
-				return fmt.Errorf("%s push CI at %s concluded %q: %s", workflow, m.sha, run.Conclusion, run.URL)
-			}
-			return nil
-		case "requested", "queued", "waiting", "pending", "in_progress":
-			if run.URL != waitingURL {
-				fmt.Fprintln(os.Stderr, "Waiting for", workflow, run.URL)
-				waitingURL = run.URL
-			}
-			select {
-			case <-ctx.Done():
-				return fmt.Errorf("waiting for %s push CI at %s (%s): %w", workflow, m.sha, run.URL, ctx.Err())
-			case <-time.After(10 * time.Second):
-			}
-		default:
-			return fmt.Errorf("unexpected %s push CI status %q: %s", workflow, run.Status, run.URL)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(min(10*time.Second, time.Until(deadline))):
 		}
 	}
+	if seen {
+		return fmt.Errorf("waiting for %s push CI at %s (%s): %w", workflow, m.sha, waitingURL, context.DeadlineExceeded)
+	}
+	return fmt.Errorf("no %s push CI run for %s on %s: %w", workflow, m.sha, r.DefaultBranchRef.Name, context.DeadlineExceeded)
 }
 
 func (m *publisher) lookup(ctx context.Context) (*releaseState, error) {
-	// Like gh release view, use GraphQL to include drafts with a pending tag.
-	// https://github.com/cli/cli/issues/6599
-	const query = `query($owner: String!, $name: String!, $version: String!, $ref: String!) {
-	  repository(owner: $owner, name: $name) {
-	    release(tagName: $version) { databaseId }
-	    ref(qualifiedName: $ref) { target { __typename oid } }
-	  }
-	}`
 	r := m.repo
-	data, err := output(ctx, "gh", "api", "graphql", "--hostname", r.host,
-		"-f", "query="+query, "-f", "owner="+r.owner, "-f", "name="+r.name,
-		"-f", "version="+m.version, "-f", "ref=refs/tags/"+m.version,
-		"--jq", `.data.repository // error("repository unavailable") | {id: .release.databaseId, kind: .ref.target.__typename, oid: .ref.target.oid}`)
+	found, err := r.lookupVersion(ctx, m.version)
 	if err != nil {
-		return nil, fmt.Errorf("look up release and tag %s: %w", m.version, err)
-	}
-	var found releaseLookup
-	if err := json.Unmarshal(data, &found); err != nil {
 		return nil, err
 	}
 	state := &releaseState{tagSHA: found.OID}

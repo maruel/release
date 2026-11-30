@@ -66,7 +66,9 @@ commit you already previewed, use the pinned command printed by the preview:
 release start v1.2.0 --commit <reviewed-default-branch-sha>
 ```
 
-The command checks the public notes and dispatches
+Preview and start both reject a version that already has a Git tag or GitHub release, including a draft.
+In a module that declares the tool, preview prints a pinned `go tool release start` command.
+The start command checks the public notes and dispatches
 `.github/workflows/release-start.yml` on the remote default branch. The workflow
 receives two string inputs, `version` and `commit`. Open the returned run URL to
 follow the checks and publication. If dispatch fails or the connection drops,
@@ -88,8 +90,9 @@ CI workflow filename.
 release publish-module "$VERSION" --commit "$COMMIT" --require-ci check.yml
 ```
 
-The tool checks the root module path and waits up to an hour for successful
-push CI on the reviewed commit. It creates a child named `Release vX.Y.Z`
+The tool checks the root module path and allows a minute for the default branch’s
+push CI run to appear on the reviewed commit. Once visible, the run has up to an
+hour to succeed. It creates a child named `Release vX.Y.Z`
 that changes only `RELEASE_NOTES.md`, retaining its title. It pushes that
 child only if the default branch still points at the reviewed commit. GitHub
 publishes the tag on the child using the public notes from its parent. The

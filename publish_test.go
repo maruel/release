@@ -89,7 +89,7 @@ func testPublishModule(t *testing.T) {
 	guarded := []string{"publish-module", version, "--commit", f.parent, "--require-ci", "check.yml"}
 	module := ghStep{Args: []string{api + "/contents/go.mod?ref=" + f.parent}, Output: "module github.com/example/product"}
 	ci := func(status, conclusion string) ghStep {
-		return ghStep{Args: []string{api + "/actions/workflows/check.yml/runs?event=push&head_sha=" + f.parent + "&per_page=1"}, Output: fmt.Sprintf(`{"status":%q,"conclusion":%q,"html_url":"https://github.com/example/product/actions/runs/3"}`, status, conclusion)}
+		return ghStep{Args: []string{api + "/actions/workflows/check.yml/runs?event=push&branch=trunk&head_sha=" + f.parent + "&per_page=1"}, Output: fmt.Sprintf(`{"status":%q,"conclusion":%q,"html_url":"https://github.com/example/product/actions/runs/3"}`, status, conclusion)}
 	}
 	success := ci("completed", "success")
 	t.Run("valid", func(t *testing.T) {
@@ -152,7 +152,6 @@ func testPublishModule(t *testing.T) {
 			steps []ghStep
 			want  string
 		}{
-			{"missing CI", []ghStep{module, missing}, "no check.yml push CI run"},
 			{"failed CI", []ghStep{module, ci("completed", "failure")}, `concluded "failure"`},
 			{"cancelled CI", []ghStep{module, ci("completed", "cancelled")}, `concluded "cancelled"`},
 			{"CI unavailable", []ghStep{module, denied}, "look up check.yml push CI"},

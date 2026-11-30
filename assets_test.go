@@ -112,7 +112,7 @@ func testPublishAssets(t *testing.T) {
 	draft := lookup(`{"id":7,"kind":null,"oid":null}`)
 	final := lookup(`{"id":7,"kind":"Commit","oid":"` + child + `"}`)
 	module := ghStep{Args: []string{api + "/contents/go.mod?ref=" + f.parent}, Output: "module github.com/example/product"}
-	ci := ghStep{Args: []string{api + "/actions/workflows/test.yml/runs?event=push&head_sha=" + f.parent + "&per_page=1"}, Output: `{"status":"completed","conclusion":"success"}`}
+	ci := ghStep{Args: []string{api + "/actions/workflows/test.yml/runs?event=push&branch=trunk&head_sha=" + f.parent + "&per_page=1"}, Output: `{"status":"completed","conclusion":"success"}`}
 	create := ghStep{Args: []string{"api", "--hostname", "github.com", "--method", "POST", api + "/releases", "--input", "-", "--silent"}, JSON: fmt.Sprintf(`{"tag_name":%q,"target_commitish":%q,"name":%q,"body":%q,"prerelease":false,"draft":true}`, version, child, version, body)}
 	publish := ghStep{Args: []string{"api", "--hostname", "github.com", "--method", "PATCH", api + "/releases/7", "--input", "-", "--silent"}, JSON: `{"draft":false,"make_latest":"legacy"}`}
 	upload := func(file string) ghStep {
