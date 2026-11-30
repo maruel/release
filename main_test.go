@@ -1,10 +1,14 @@
 package main
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"slices"
 	"strings"
@@ -12,39 +16,102 @@ import (
 )
 
 const (
+	api        = "repos/example/product"
+	repoURL    = "https://github.com/example/product"
+	body       = "- Public note."
+	notes      = "# Pending release notes\n\n" + body + "\n\n## Documentation updates\n- Private guide edits."
 	defaultSHA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	historySHA = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 	foreignSHA = "cccccccccccccccccccccccccccccccccccccccc"
 )
 
-// TestMain also serves as the gh executable in the CLI fixture. The fixture
-// serves notes even for a SHA that belongs only to a fork.
+// TestMain also serves as the gh executable for the CLI tests.
 func TestMain(m *testing.M) {
-	if os.Getenv("RELEASE_TEST_GH") != "1" {
-		os.Exit(m.Run())
+	if os.Getenv("RELEASE_TEST_GH") == "1" {
+		os.Exit(runGHStep(os.Args[1:]))
 	}
-	args := os.Args[1:]
-	switch {
-	case slices.Contains(args, "view") && slices.Contains(args, "repo"):
-		fmt.Println(`{"url":"https://github.com/example/product","defaultBranchRef":{"name":"trunk"},"latestRelease":null}`)
-	case slices.Contains(args, "graphql"):
-		switch {
-		case slices.Contains(args, "prefix=refs/tags/") && slices.Contains(args, "sha="+historySHA):
-			fmt.Println("BEHIND")
-		default:
-			fmt.Println("DIVERGED")
+	os.Exit(m.Run())
+}
+
+// Each fake gh process consumes exactly one expected API call. A mismatch is
+// recorded on disk so a lost-response test cannot accidentally swallow it.
+type ghStep struct {
+	Args   []string `json:"args"`
+	JSON   string   `json:"json,omitempty"`
+	Output string   `json:"output,omitempty"`
+	Fail   bool     `json:"fail,omitempty"`
+}
+
+func runGHStep(args []string) int {
+	const path = "steps.json"
+	data, err := os.ReadFile(path)
+	var steps []ghStep
+	if err != nil || json.Unmarshal(data, &steps) != nil || len(steps) == 0 {
+		fmt.Fprintln(os.Stderr, "unexpected additional gh call:", args)
+		_ = os.WriteFile(path, []byte("unexpected gh call"), 0o600)
+		return 1
+	}
+	step := &steps[0]
+	for _, arg := range step.Args {
+		if !slices.Contains(args, arg) {
+			fmt.Fprintf(os.Stderr, "missing %q from %q\n", arg, args)
+			return 1
 		}
-	case slices.Contains(args, "repos/example/product/commits/trunk"):
-		fmt.Println(defaultSHA)
-	case slices.Contains(args, "repos/example/product/contents/RELEASE_NOTES.md?ref="+defaultSHA),
-		slices.Contains(args, "repos/example/product/contents/RELEASE_NOTES.md?ref="+historySHA),
-		slices.Contains(args, "repos/example/product/contents/RELEASE_NOTES.md?ref="+foreignSHA):
-		fmt.Println("# Pending product release notes\n\n- First release.")
-	default:
-		fmt.Fprintln(os.Stderr, "unexpected gh call:", args)
-		os.Exit(1)
 	}
-	os.Exit(0)
+	if slices.Contains(args, "--method") && !slices.Equal(step.Args, args) {
+		fmt.Fprintln(os.Stderr, "unexpected mutation:", args)
+		return 1
+	}
+	if step.JSON != "" {
+		payload, err := io.ReadAll(os.Stdin)
+		var got, want map[string]any
+		if err != nil || json.Unmarshal(payload, &got) != nil || json.Unmarshal([]byte(step.JSON), &want) != nil || !reflect.DeepEqual(got, want) {
+			fmt.Fprintf(os.Stderr, "gh request JSON %s, want %s\n", payload, step.JSON)
+			return 1
+		}
+	}
+	rest, err := json.Marshal(steps[1:])
+	if err != nil || os.WriteFile(path, rest, 0o600) != nil {
+		return 1
+	}
+	fmt.Print(step.Output)
+	if step.Fail {
+		return 1
+	}
+	return 0
+}
+
+func repoStep(latest string) ghStep {
+	return ghStep{Args: []string{"repo", "view", "--", repoURL}, Output: `{"url":"` + repoURL + `","defaultBranchRef":{"name":"trunk"},"latestRelease":` + latest + `}`}
+}
+
+func refStep(sha, refs, status string) ghStep {
+	return ghStep{Args: []string{"graphql", "owner=example", "name=product", "sha=" + sha, "prefix=refs/" + refs + "/"}, Output: status}
+}
+
+func notesStep(sha, content string) ghStep {
+	return ghStep{Args: []string{api + "/contents/RELEASE_NOTES.md?ref=" + sha}, Output: content}
+}
+
+func runWithGH(t *testing.T, args []string, steps ...ghStep) (string, error) {
+	if steps == nil {
+		steps = []ghStep{}
+	}
+	const path = "steps.json"
+	data, err := json.Marshal(steps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	err = run(t.Context(), args, &out)
+	left, readErr := os.ReadFile(path)
+	if readErr != nil || string(left) != "[]" {
+		t.Fatalf("unconsumed calls %s, %v; command returned %v", left, readErr, err)
+	}
+	return out.String(), err
 }
 
 func TestRun(t *testing.T) {
@@ -74,18 +141,33 @@ func TestRun(t *testing.T) {
 			t.Fatalf("git %s: %s: %v", args, out, err)
 		}
 	}
+	t.Run("publish-module", testPublishModule)
+	const firstNotes = "# Pending product release notes\n\n- First release."
+	const version = "v1.0.0"
+	const runURL = repoURL + "/actions/runs/254"
+	repo := repoStep("null")
+	pinned := []ghStep{repo, refStep(historySHA, "heads", "BEHIND"), notesStep(historySHA, notes)}
+	dispatch := ghStep{Args: []string{"api", "--hostname", "github.com", "--method", "POST", "-H", "X-GitHub-Api-Version: 2026-03-10", api + "/actions/workflows/release-start.yml/dispatches", "-f", "ref=trunk", "-f", "inputs[version]=" + version, "-f", "inputs[commit]=" + historySHA, "--jq", ".html_url // empty"}, Output: runURL}
+	start := []string{"start", version, "--commit", historySHA}
 	t.Run("valid", func(t *testing.T) {
+		t.Run("dispatch reviewed candidate", func(t *testing.T) {
+			got, err := runWithGH(t, start, append(slices.Clone(pinned), dispatch)...)
+			if err != nil || got != runURL+"\n" {
+				t.Fatalf("got %q, %v; want %q", got, err, runURL)
+			}
+		})
 		for _, tc := range []struct {
-			name string
-			args []string
-			sha  string
+			name  string
+			args  []string
+			sha   string
+			steps []ghStep
 		}{
-			{"first release on remote default", []string{"preview", "v1.0.0"}, defaultSHA},
-			{"ancestor of a published tag", []string{"preview", "v1.0.0-rc.1", "--commit", historySHA}, historySHA},
+			{"first release on remote default", []string{"preview", version}, defaultSHA, []ghStep{repo, {Args: []string{api + "/commits/trunk"}, Output: defaultSHA}, notesStep(defaultSHA, firstNotes)}},
+			{"ancestor of a published tag", []string{"preview", "v1.0.0-rc.1", "--commit", historySHA}, historySHA, []ghStep{repo, refStep(historySHA, "heads", "DIVERGED"), refStep(historySHA, "tags", "BEHIND"), notesStep(historySHA, firstNotes)}},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				var b strings.Builder
-				if err := run(t.Context(), tc.args, &b); err != nil {
+				got, err := runWithGH(t, tc.args, tc.steps...)
+				if err != nil {
 					t.Fatal(err)
 				}
 				want := fmt.Sprintf(`Release     https://github.com/example/product %[1]s
@@ -97,30 +179,39 @@ GitHub release body
 
 - First release.
 
-Planned command (start is not implemented yet)
+Start command
   release start %[1]s --commit %[2]s
 `, tc.args[1], tc.sha)
-				if got := b.String(); got != want {
+				if got != want {
 					t.Fatalf("got %q, want %q", got, want)
 				}
 			})
 		}
 	})
 	t.Run("error", func(t *testing.T) {
+		failedDispatch := dispatch
+		failedDispatch.Fail = true
+		noURL := dispatch
+		noURL.Output = ""
 		for _, tc := range []struct {
-			name string
-			args []string
-			want string
+			name  string
+			args  []string
+			steps []ghStep
+			want  string
 		}{
-			{"empty version", []string{"preview", ""}, "expected a full semantic version"},
-			{"build metadata", []string{"preview", "v1.0.0+local"}, "expected a full semantic version"},
-			{"commit from a fork", []string{"preview", "v1.0.0", "--commit", foreignSHA}, "outside the history"},
+			{"missing start commit", []string{"start", version}, nil, "requires --commit"},
+			{"missing publish commit", []string{"publish-module", version}, nil, "requires --commit"},
+			{"empty version", []string{"preview", ""}, nil, "expected a full semantic version"},
+			{"build metadata", []string{"preview", "v1.0.0+local"}, nil, "expected a full semantic version"},
+			{"commit from a fork", []string{"preview", version, "--commit", foreignSHA}, []ghStep{repo, refStep(foreignSHA, "heads", "DIVERGED"), refStep(foreignSHA, "tags", "DIVERGED")}, "outside the history"},
+			{"workflow unavailable", start, append(slices.Clone(pinned), failedDispatch), "before retrying"},
+			{"dispatch response lost", start, append(slices.Clone(pinned), noURL), "before retrying"},
+			{"empty public notes", start, []ghStep{repo, refStep(historySHA, "heads", "BEHIND"), notesStep(historySHA, "# Pending release notes\n\n## Documentation updates\n- Guide only.")}, "add public release notes"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				var b strings.Builder
-				err := run(t.Context(), tc.args, &b)
-				if err == nil || !strings.Contains(err.Error(), tc.want) || b.Len() != 0 {
-					t.Fatalf("output %q, error %v, want %q", b.String(), err, tc.want)
+				got, err := runWithGH(t, tc.args, tc.steps...)
+				if err == nil || !strings.Contains(err.Error(), tc.want) || got != "" {
+					t.Fatalf("output %q, error %v, want %q", got, err, tc.want)
 				}
 			})
 		}

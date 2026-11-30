@@ -1,6 +1,6 @@
 # release
 
-Preview a GitHub release from the product checkout. Choose the version yourself.
+Preview and start a GitHub release from the product checkout. Choose the version yourself.
 The preview reads the remote repository and leaves the checkout and GitHub unchanged.
 
 ## Run a preview
@@ -42,8 +42,40 @@ omits that first heading and keeps other headings as public Markdown. Products w
 end with `## Documentation updates` followed by the pages and edits to
 publish after release. A preview requires public content.
 
-The displayed `release start` command records the proposed handoff for the
-pinned commit. Publishing support is planned.
+## Start the release
+
+Once the preview looks right, run the command it prints in the same checkout.
+
+```sh
+release start v1.2.0 --commit <full-published-commit-sha>
+```
+
+The command checks the public notes again and dispatches
+`.github/workflows/release-start.yml` on the remote default branch. The workflow
+receives two string inputs, `version` and `commit`. Open the returned run URL to
+follow the checks and publication. If dispatch fails or the connection drops,
+check the repository’s Actions runs before starting another one.
+
+## Adopt the module workflow
+
+The first consumer is genai. Put the workflow on the product’s default branch
+and give the caller permission to dispatch Actions. Pin the release tool to a
+published commit. Run the candidate’s checks in a job with read-only access.
+After it succeeds, a separate job with `contents: write` runs the pinned tool
+from a checkout whose `origin` points to the product.
+
+```sh
+release publish-module "$VERSION" --commit "$COMMIT"
+```
+
+Keep candidate code out of the write-enabled job and serialize releases of the
+same version. The tool reads the public notes at the selected commit. A Go module
+has no uploaded downloads to stage, so one GitHub publication request creates
+the release and tag. The tool then verifies the published notes, prerelease
+status, empty asset list and tag target. Rerunning the workflow recognizes a
+matching release and can finish a matching draft. Resolve any conflicting tag,
+draft or public release before retrying. Products with binary downloads need a
+workflow that also builds and verifies their assets.
 
 ## Development
 
