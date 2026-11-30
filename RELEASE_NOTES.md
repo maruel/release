@@ -6,3 +6,5 @@
   with the same staged files resumes missing uploads.
 - Run `release check-ci` before signing to validate the candidate and wait
   for its push CI using a read-only token.
+- Run `release start vX.Y.Z` to release the current default-branch tip on
+  `origin`. Pass `--commit` to select a specific published commit.

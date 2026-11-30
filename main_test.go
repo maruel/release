@@ -187,6 +187,13 @@ func TestRun(t *testing.T) {
 		})
 	})
 	t.Run("valid", func(t *testing.T) {
+		t.Run("dispatch remote default branch tip", func(t *testing.T) {
+			commit := ghStep{Args: []string{api + "/commits/trunk"}, Output: historySHA}
+			got, err := runWithGH(t, []string{"start", version}, repo, commit, notesStep(historySHA, notes), dispatch)
+			if err != nil || got != runURL+"\n" {
+				t.Fatalf("got %q, %v; want %q", got, err, runURL)
+			}
+		})
 		t.Run("dispatch reviewed candidate", func(t *testing.T) {
 			got, err := runWithGH(t, start, append(slices.Clone(pinned), dispatch)...)
 			if err != nil || got != runURL+"\n" {
@@ -240,7 +247,7 @@ Start command
 			{"missing check-ci workflow", []string{"check-ci", version, "--commit", historySHA}, nil, "requires --require-ci"},
 			{"missing asset directory", []string{"publish-assets", version, "--commit", historySHA, "--require-ci", "check.yml"}, nil, "usage:"},
 			{"missing asset CI workflow", []string{"publish-assets", version, "--commit", historySHA, "--assets", "."}, nil, "usage:"},
-			{"missing start commit", []string{"start", version}, nil, "requires --commit"},
+			{"unresolvable default branch", []string{"start", version}, []ghStep{repo, {Args: []string{api + "/commits/trunk"}, Fail: true}}, "resolve published commit trunk"},
 			{"missing publish commit", []string{"publish-module", version}, nil, "requires --commit"},
 			{"empty version", []string{"preview", ""}, nil, "expected a full semantic version"},
 			{"build metadata", []string{"preview", "v1.0.0+local"}, nil, "expected a full semantic version"},

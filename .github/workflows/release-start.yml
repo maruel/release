@@ -9,7 +9,7 @@ on:
         required: true
         type: string
       commit:
-        description: Full published commit SHA selected by release preview
+        description: Full published commit SHA to release
         required: true
         type: string
 

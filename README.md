@@ -44,13 +44,20 @@ publish after release. A preview requires public content.
 
 ## Start the release
 
-Once the preview looks right, run the command it prints in the same checkout.
+To release the current tip of the default branch on `origin`, run:
+
+```sh
+release start v1.2.0
+```
+
+The CLI resolves the branch once and dispatches that exact SHA. To release a
+commit you already previewed, use the pinned command printed by the preview:
 
 ```sh
 release start v1.2.0 --commit <full-published-commit-sha>
 ```
 
-The command checks the public notes again and dispatches
+The command checks the public notes and dispatches
 `.github/workflows/release-start.yml` on the remote default branch. The workflow
 receives two string inputs, `version` and `commit`. Open the returned run URL to
 follow the checks and publication. If dispatch fails or the connection drops,

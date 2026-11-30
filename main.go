@@ -1,4 +1,4 @@
-// Command release previews releases and dispatches their publication from reviewed commits.
+// Command release previews GitHub releases and dispatches their publication at a selected commit.
 package main
 
 import (
@@ -19,7 +19,7 @@ import (
 	"golang.org/x/mod/semver"
 )
 
-const usage = "usage: release preview vX.Y.Z [--commit FULL_SHA]\n       release start vX.Y.Z --commit FULL_SHA\n       release publish-module vX.Y.Z --commit FULL_SHA [--require-ci WORKFLOW]\n       release publish-assets vX.Y.Z --commit FULL_SHA --require-ci WORKFLOW --assets DIR\n       release check-ci vX.Y.Z --commit FULL_SHA --require-ci WORKFLOW"
+const usage = "usage: release preview vX.Y.Z [--commit FULL_SHA]\n       release start vX.Y.Z [--commit FULL_SHA]\n       release publish-module vX.Y.Z --commit FULL_SHA [--require-ci WORKFLOW]\n       release publish-assets vX.Y.Z --commit FULL_SHA --require-ci WORKFLOW --assets DIR\n       release check-ci vX.Y.Z --commit FULL_SHA --require-ci WORKFLOW"
 
 var fullSHA = regexp.MustCompile("^[0-9a-fA-F]{40}$")
 
@@ -69,8 +69,8 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 			return fmt.Errorf("%s (--commit requires a 40-digit hexadecimal SHA)", usage)
 		}
 		commit = strings.ToLower(args[3])
-	} else if args[0] != "preview" {
-		return fmt.Errorf("%s requires --commit FULL_SHA from the preview", args[0])
+	} else if args[0] != "preview" && args[0] != "start" {
+		return fmt.Errorf("%s requires --commit FULL_SHA", args[0])
 	}
 
 	origin, err := output(ctx, "git", "remote", "get-url", "origin")
