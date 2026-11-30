@@ -16,16 +16,16 @@ Run the installed command in the product repository with Git and an authenticate
 
 ```sh
 release preview v1.2.0
-release preview v1.2.0-rc.1 --commit <full-published-commit-sha>
+release preview v1.2.0-rc.1 --commit <reviewed-default-branch-sha>
 ```
 
 Use a canonical Go version tag with a full major, minor and patch. Prerelease
 suffixes such as `-rc.1` are supported.
 
 The tool uses the GitHub repository addressed by the checkout's `origin`.
-By default it resolves the remote default branch to a commit once. An explicit
-commit must belong to the history of a branch or tag on that remote. Local working files and local branch tips never
-supply the notes.
+With no `--commit`, the tool selects the current remote default-branch tip. If
+you supply a SHA, it must still be that tip. A moving branch requires a fresh
+preview. Local edits do not supply the release notes.
 
 The output includes the candidate SHA, a comparison with GitHub's latest
 published stable release, the public release body and any queued guide edits.
@@ -36,11 +36,15 @@ naming or signing changes. A repository's first release has no asset baseline.
 
 ## Write the notes
 
-Put `RELEASE_NOTES.md` at the product root. Begin with an ATX heading starting
-with `# Pending `, for example `# Pending product release notes`. The preview
-omits that first heading and keeps other headings as public Markdown. Products with a separate live documentation site can
-end with `## Documentation updates` followed by the pages and edits to
-publish after release. A preview requires public content.
+Start the root `RELEASE_NOTES.md` with `# Pending release notes` or
+`# Pending <project> release notes`. Add public Markdown below the title.
+A short list or paragraph is sufficient. For longer releases, use unique,
+nonempty sections with plain-text `##` headings.
+
+Products that publish live guides can end with `## Documentation updates`
+and the queued edits. Use that exact heading so the tool can exclude the
+queue from the GitHub release body. A file containing only its title is the
+empty template. Releasing requires at least one public note.
 
 ## Start the release
 
@@ -54,7 +58,7 @@ The CLI resolves the branch once and dispatches that exact SHA. To release a
 commit you already previewed, use the pinned command printed by the preview:
 
 ```sh
-release start v1.2.0 --commit <full-published-commit-sha>
+release start v1.2.0 --commit <reviewed-default-branch-sha>
 ```
 
 The command checks the public notes and dispatches
@@ -63,72 +67,75 @@ receives two string inputs, `version` and `commit`. Open the returned run URL to
 follow the checks and publication. If dispatch fails or the connection drops,
 check the repository’s Actions runs before starting another one.
 
+To check release readiness on its own, run `release check-ci vX.Y.Z --commit
+<SHA> --require-ci <workflow>`. It verifies the default-branch tip, notes, module
+path and CI without creating the local Git objects used for packaging.
+
 ## Adopt the module workflow
 
 Use [this repository’s workflow](.github/workflows/release-start.yml) as an example.
-Put the workflow on the product’s default branch and give the caller permission
-to dispatch Actions. Run the pinned release tool from a trusted checkout of
-the product. Grant the publishing job `actions: read` and `contents: write`.
-Pass the filename of the product’s push CI workflow:
+Run the tool from the trusted workflow checkout. Grant the publishing job
+`actions: read` and `contents: write` and allow its identity to update the
+default branch. Set `GH_TOKEN` for the tool and provide the product’s push
+CI workflow filename.
 
 ```sh
 release publish-module "$VERSION" --commit "$COMMIT" --require-ci check.yml
 ```
 
-With `--require-ci`, the publisher checks the root module path at the selected commit
-against the repository and version before creating a release or publishing a draft.
-It looks up the latest push run of the named workflow for that exact commit. A successful
-run permits publication. A pending run is polled for up to an hour. A missing
-run or an unsuccessful conclusion stops publication. The same gate applies to
-manual dispatches in the Actions UI. Workflows that run their own checks can
-continue to invoke `publish-module` without `--require-ci`.
+The tool checks the root module path and waits up to an hour for successful
+push CI on the reviewed commit. It creates a child named `Release vX.Y.Z`
+that changes only `RELEASE_NOTES.md`, retaining its title. It pushes that
+child only if the default branch still points at the reviewed commit. GitHub
+publishes the tag on the child using the public notes from its parent. The
+website checklist remains accessible after publication:
 
-Keep candidate code out of the write-enabled job and serialize releases of the
-same version. The tool reads the public notes at the selected commit. A Go module
-has no uploaded downloads to stage, so one GitHub publication request creates
-the release and tag. The tool then verifies the published notes, prerelease
-status, empty asset list and tag target. Rerunning the workflow recognizes a
-matching release and can finish a matching draft. Resolve any conflicting tag,
-draft or public release before retrying.
+```sh
+git show 'vX.Y.Z^:RELEASE_NOTES.md'
+```
 
 ## Publish binary downloads
 
-Before signing or notarizing a build, validate the candidate, notes, module
-path and push CI with a read-only job:
+In the read-only build job, run `prepare` from the product checkout with
+`GH_TOKEN` available. It validates the notes and push CI and prints the
+cleanup commit SHA. The commit is available locally, including to a local
+packaging clone. Pass that SHA to the product’s build recipe so it can tag
+the child privately and stamp the binaries before signing.
 
 ```sh
-release check-ci "$VERSION" --commit "$COMMIT" --require-ci test.yml
+release_sha=$(go tool release prepare "$VERSION" --commit "$COMMIT" --require-ci test.yml)
+scripts/package_release.sh "$VERSION" "$release_sha" "$RUNNER_TEMP/archives"
+echo "release_sha=$release_sha" >> "$GITHUB_OUTPUT"
 ```
 
-The product workflow builds the selected commit, signs and notarizes any
-required packages, and checks its expected filenames before it hands the final
-files to the publish job. Put them in one flat directory alongside a
-`checksums.txt` with one SHA-256 line per download in `sha256sum` format.
-Use portable asset basenames with ASCII letters, digits, underscores, hyphens
-and single dots between components. Run the pinned
-publisher from the trusted workflow checkout:
+Keep the build job output and resulting artifacts for the publish job. Pass
+the **same build SHA** as `RELEASE_SHA`. Stage all signed and unsigned downloads
+in a flat directory alongside a `checksums.txt` in `sha256sum` format. Use
+portable basenames with ASCII letters, digits, underscores, hyphens and
+single dots between components.
 
 ```sh
-release publish-assets "$VERSION" --commit "$COMMIT" --require-ci test.yml --assets dist
+go tool release publish-assets "$VERSION" --commit "$COMMIT" \
+  --release-commit "$RELEASE_SHA" --require-ci test.yml --assets dist
 ```
 
-The publisher validates the complete directory and checks the same push CI
-and module path as the gated module workflow. It creates a draft targeting the
-selected commit, uploads the checksum file first, then uploads the downloads.
-This records the expected bytes of every download, including any still missing
-when an upload is interrupted.
-It checks GitHub’s uploaded file names, sizes and SHA-256 digests before
-publishing and verifies the release and tag afterwards. Keep the original
-staged files for retries, particularly when signatures contain timestamps.
-A retry can upload missing files to a matching draft or recognize a completed
-release. Conflicting drafts, tags and assets require maintainer intervention.
+The publisher reconstructs the child, checks it against the SHA supplied by
+the build, validates the local assets and rechecks the parent's CI. It then
+pushes the cleanup commit, stages the checksum list and downloads in a draft,
+and verifies GitHub’s file names, sizes and SHA-256 digests before publishing
+the release and tag. A build or signing failure leaves the remote untouched.
+
+If the branch moves before the cleanup push, preview its new tip and start
+again. If publication fails **after** that push, rerun the failed publish job
+in the same Actions run. It uses the original parent, child and staged bytes,
+even if new changes have since landed on top of the cleanup. Conflicting
+drafts, tags or uploaded assets require maintainer intervention.
 
 ## Releasing this CLI
 
-Record user-visible changes in `RELEASE_NOTES.md` as they land. To cut a release,
-preview the chosen version and run the printed start command. The workflow runs the CLI from the exact default-branch commit selected by
-GitHub for the dispatch. After publication, clear
-the shipped entries and retain any newer notes.
+Record user-visible changes in `RELEASE_NOTES.md`. Preview the chosen version
+and run the printed start command. The workflow uses this checkout’s publisher
+to create and publish the cleanup commit.
 
 ## Development
 

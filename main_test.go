@@ -100,8 +100,8 @@ func repoStep(latest string) ghStep {
 	return ghStep{Args: []string{"repo", "view", "--", repoURL}, Output: `{"url":"` + repoURL + `","defaultBranchRef":{"name":"trunk"},"latestRelease":` + latest + `}`}
 }
 
-func refStep(sha, refs, status string) ghStep {
-	return ghStep{Args: []string{"graphql", "owner=example", "name=product", "sha=" + sha, "prefix=refs/" + refs + "/"}, Output: status}
+func tipStep(sha string) ghStep {
+	return ghStep{Args: []string{api + "/commits/refs%2Fheads%2Ftrunk"}, Output: sha}
 }
 
 func notesStep(sha, content string) ghStep {
@@ -158,13 +158,34 @@ func TestRun(t *testing.T) {
 			t.Fatalf("git %s: %s: %v", args, out, err)
 		}
 	}
+	t.Run("prepare", func(t *testing.T) {
+		const version = "v1.2.3"
+		f := newPublicationFixture(t)
+		calls := f.candidateSteps("null")
+		calls = slices.Insert(calls, 1, tipStep(f.parent))
+		calls = append(calls,
+			ghStep{Args: []string{api + "/contents/go.mod?ref=" + f.parent}, Output: "module github.com/example/product"},
+			ghStep{Args: []string{api + "/actions/workflows/check.yml/runs?event=push&head_sha=" + f.parent + "&per_page=1"}, Output: `{"status":"completed","conclusion":"success"}`},
+		)
+		out, err := runWithGH(t, []string{"prepare", version, "--commit", f.parent, "--require-ci", "check.yml"}, calls...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		child := strings.TrimSpace(out)
+		if !fullSHA.MatchString(child) || commitGit(t, ".", "rev-parse", child+"^") != f.parent || f.tip(t) != f.parent {
+			t.Fatalf("prepare returned %q, remote tip %s, reviewed parent %s", out, f.tip(t), f.parent)
+		}
+		if got := commitGit(t, ".", "show", child+":RELEASE_NOTES.md"); got != "# Pending release notes" {
+			t.Fatalf("cleanup contains %q", got)
+		}
+	})
 	t.Run("publish-module", testPublishModule)
 	t.Run("publish-assets", testPublishAssets)
 	const firstNotes = "# Pending product release notes\n\n- First release."
 	const version = "v1.0.0"
 	const runURL = repoURL + "/actions/runs/254"
 	repo := repoStep("null")
-	pinned := []ghStep{repo, refStep(historySHA, "heads", "BEHIND"), notesStep(historySHA, notes)}
+	pinned := []ghStep{repo, tipStep(historySHA), notesStep(historySHA, notes)}
 	dispatch := ghStep{Args: []string{"api", "--hostname", "github.com", "--method", "POST", "-H", "X-GitHub-Api-Version: 2026-03-10", api + "/actions/workflows/release-start.yml/dispatches", "-f", "ref=trunk", "-f", "inputs[version]=" + version, "-f", "inputs[commit]=" + historySHA, "--jq", ".html_url // empty"}, Output: runURL}
 	start := []string{"start", version, "--commit", historySHA}
 	t.Run("check-ci", func(t *testing.T) {
@@ -188,7 +209,7 @@ func TestRun(t *testing.T) {
 	})
 	t.Run("valid", func(t *testing.T) {
 		t.Run("dispatch remote default branch tip", func(t *testing.T) {
-			commit := ghStep{Args: []string{api + "/commits/trunk"}, Output: historySHA}
+			commit := tipStep(historySHA)
 			got, err := runWithGH(t, []string{"start", version}, repo, commit, notesStep(historySHA, notes), dispatch)
 			if err != nil || got != runURL+"\n" {
 				t.Fatalf("got %q, %v; want %q", got, err, runURL)
@@ -206,8 +227,8 @@ func TestRun(t *testing.T) {
 			sha   string
 			steps []ghStep
 		}{
-			{"first release on remote default", []string{"preview", version}, defaultSHA, []ghStep{repo, {Args: []string{api + "/commits/trunk"}, Output: defaultSHA}, notesStep(defaultSHA, firstNotes)}},
-			{"ancestor of a published tag", []string{"preview", "v1.0.0-rc.1", "--commit", historySHA}, historySHA, []ghStep{repo, refStep(historySHA, "heads", "DIVERGED"), refStep(historySHA, "tags", "BEHIND"), notesStep(historySHA, firstNotes)}},
+			{"first release on remote default", []string{"preview", version}, defaultSHA, []ghStep{repo, tipStep(defaultSHA), notesStep(defaultSHA, firstNotes)}},
+			{"explicit default-branch tip", []string{"preview", "v1.0.0-rc.1", "--commit", historySHA}, historySHA, []ghStep{repo, tipStep(historySHA), notesStep(historySHA, firstNotes)}},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				got, err := runWithGH(t, tc.args, tc.steps...)
@@ -243,18 +264,20 @@ Start command
 			steps []ghStep
 			want  string
 		}{
-			{"empty CI workflow", []string{"publish-module", version, "--commit", historySHA, "--require-ci", ""}, nil, "requires a workflow filename"},
+			{"empty CI workflow", []string{"publish-module", version, "--commit", historySHA, "--require-ci", ""}, nil, "workflow filename"},
 			{"missing check-ci workflow", []string{"check-ci", version, "--commit", historySHA}, nil, "requires --require-ci"},
 			{"missing asset directory", []string{"publish-assets", version, "--commit", historySHA, "--require-ci", "check.yml"}, nil, "usage:"},
 			{"missing asset CI workflow", []string{"publish-assets", version, "--commit", historySHA, "--assets", "."}, nil, "usage:"},
-			{"unresolvable default branch", []string{"start", version}, []ghStep{repo, {Args: []string{api + "/commits/trunk"}, Fail: true}}, "resolve published commit trunk"},
+			{"unresolvable default branch", []string{"start", version}, []ghStep{repo, {Args: tipStep("").Args, Fail: true}}, "resolve published commit trunk"},
 			{"missing publish commit", []string{"publish-module", version}, nil, "requires --commit"},
 			{"empty version", []string{"preview", ""}, nil, "expected a full semantic version"},
 			{"build metadata", []string{"preview", "v1.0.0+local"}, nil, "expected a full semantic version"},
-			{"commit from a fork", []string{"preview", version, "--commit", foreignSHA}, []ghStep{repo, refStep(foreignSHA, "heads", "DIVERGED"), refStep(foreignSHA, "tags", "DIVERGED")}, "outside the history"},
+			{"stale preview", []string{"preview", version, "--commit", foreignSHA}, []ghStep{repo, tipStep(defaultSHA)}, "not the default branch tip"},
+			{"stale start", start, []ghStep{repo, tipStep(defaultSHA)}, "not the default branch tip"},
+			{"stale build", []string{"prepare", version, "--commit", historySHA, "--require-ci", "ci.yml"}, []ghStep{repo, tipStep(defaultSHA)}, "not the default branch tip"},
 			{"workflow unavailable", start, append(slices.Clone(pinned), failedDispatch), "before retrying"},
 			{"dispatch response lost", start, append(slices.Clone(pinned), noURL), "before retrying"},
-			{"empty public notes", start, []ghStep{repo, refStep(historySHA, "heads", "BEHIND"), notesStep(historySHA, "# Pending release notes\n\n## Documentation updates\n- Guide only.")}, "add public release notes"},
+			{"empty public notes", start, []ghStep{repo, tipStep(historySHA), notesStep(historySHA, "# Pending release notes\n\n## Documentation updates\n- Guide only.")}, "add public release notes"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				got, err := runWithGH(t, tc.args, tc.steps...)

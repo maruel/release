@@ -101,17 +101,19 @@ func testPublishAssets(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	args := []string{"publish-assets", version, "--commit", historySHA, "--require-ci", "test.yml", "--assets", dir}
-	candidate := []ghStep{repoStep("null"), refStep(historySHA, "heads", "BEHIND"), notesStep(historySHA, notes)}
+	f := newPublicationFixture(t)
+	child := f.child(t, version)
+	args := []string{"publish-assets", version, "--commit", f.parent, "--release-commit", child, "--require-ci", "test.yml", "--assets", dir}
+	candidate := f.candidateSteps("null")
 	lookup := func(response string) ghStep {
 		return ghStep{Args: []string{"graphql", "version=" + version, "ref=refs/tags/" + version}, Output: response}
 	}
 	empty := lookup(`{"id":null,"kind":null,"oid":null}`)
 	draft := lookup(`{"id":7,"kind":null,"oid":null}`)
-	final := lookup(`{"id":7,"kind":"Commit","oid":"` + historySHA + `"}`)
-	module := ghStep{Args: []string{api + "/contents/go.mod?ref=" + historySHA}, Output: "module github.com/example/product"}
-	ci := ghStep{Args: []string{api + "/actions/workflows/test.yml/runs?event=push&head_sha=" + historySHA + "&per_page=1"}, Output: `{"status":"completed","conclusion":"success"}`}
-	create := ghStep{Args: []string{"api", "--hostname", "github.com", "--method", "POST", api + "/releases", "--input", "-", "--silent"}, JSON: fmt.Sprintf(`{"tag_name":%q,"target_commitish":%q,"name":%q,"body":%q,"prerelease":false,"draft":true}`, version, historySHA, version, body)}
+	final := lookup(`{"id":7,"kind":"Commit","oid":"` + child + `"}`)
+	module := ghStep{Args: []string{api + "/contents/go.mod?ref=" + f.parent}, Output: "module github.com/example/product"}
+	ci := ghStep{Args: []string{api + "/actions/workflows/test.yml/runs?event=push&head_sha=" + f.parent + "&per_page=1"}, Output: `{"status":"completed","conclusion":"success"}`}
+	create := ghStep{Args: []string{"api", "--hostname", "github.com", "--method", "POST", api + "/releases", "--input", "-", "--silent"}, JSON: fmt.Sprintf(`{"tag_name":%q,"target_commitish":%q,"name":%q,"body":%q,"prerelease":false,"draft":true}`, version, child, version, body)}
 	publish := ghStep{Args: []string{"api", "--hostname", "github.com", "--method", "PATCH", api + "/releases/7", "--input", "-", "--silent"}, JSON: `{"draft":false,"make_latest":"legacy"}`}
 	upload := func(file string) ghStep {
 		return ghStep{Args: []string{"release", "upload", "--repo", repoURL, "--", version, file}}
@@ -122,7 +124,7 @@ func testPublishAssets(t *testing.T) {
 	sumAsset := asset(checksumFile, manifest)
 	archive := asset(name, payload)
 	details := func(isDraft bool, assets ...string) ghStep {
-		return ghStep{Args: []string{api + "/releases/7"}, Output: fmt.Sprintf(`{"id":7,"target_commitish":%q,"body":%q,"assets":[%s],"draft":%t,"html_url":%q}`, historySHA, body, strings.Join(assets, ","), isDraft, runURL)}
+		return ghStep{Args: []string{api + "/releases/7"}, Output: fmt.Sprintf(`{"id":7,"target_commitish":%q,"body":%q,"assets":[%s],"draft":%t,"html_url":%q}`, child, body, strings.Join(assets, ","), isDraft, runURL)}
 	}
 	loseResponse := func(s ghStep) ghStep { s.Fail = true; return s }
 	ready := details(true, sumAsset, archive)
@@ -144,10 +146,50 @@ func testPublishAssets(t *testing.T) {
 				if err != nil || out != runURL+"\n" {
 					t.Fatalf("got %q, %v", out, err)
 				}
+				if tip := f.tip(t); tip != child {
+					t.Fatalf("default branch %s, want cleanup commit %s", tip, child)
+				}
 			})
 		}
 	})
+	t.Run("resume after newer notes land on the cleanup commit", func(t *testing.T) {
+		f.setTip(t, f.parent)
+		// Simulate a successful cleanup push followed by a GitHub draft API
+		// failure. A subsequent push of new notes must survive the retry.
+		out, err := runWithGH(t, args, append(slices.Clone(candidate), empty, module, ci, loseResponse(create), empty)...)
+		if tip := f.tip(t); err == nil || out != "" || tip != child {
+			t.Fatalf("first attempt got %q, %v with branch tip %s", out, err, tip)
+		}
+		commitGit(t, ".", "checkout", "-q", "--detach", child)
+		if err := os.WriteFile("RELEASE_NOTES.md", []byte("# Pending release notes\n\n- Next release.\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		commitGit(t, ".", "-c", "user.name=Maintainer", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", "commit", "-qam", "Start the next release notes")
+		newTip := commitGit(t, ".", "rev-parse", "HEAD")
+		f.setTip(t, newTip)
+		steps := append(slices.Clone(candidate), empty, module, ci, create, draft, ready, publish, final, published)
+		out, err = runWithGH(t, args, steps...)
+		if tip := f.tip(t); err != nil || out != runURL+"\n" || tip != newTip {
+			t.Fatalf("retry got %q, %v with branch tip %s", out, err, tip)
+		}
+	})
 	t.Run("error", func(t *testing.T) {
+		t.Run("build SHA and local manifest verified before the cleanup push", func(t *testing.T) {
+			for _, tc := range []struct{ name, sha, dir string }{
+				{"built the parent", f.parent, dir},
+				{"empty asset directory", child, t.TempDir()},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					f.setTip(t, f.parent)
+					publishArgs := slices.Clone(args)
+					publishArgs[5], publishArgs[len(publishArgs)-1] = tc.sha, tc.dir
+					out, err := runWithGH(t, publishArgs, candidate...)
+					if tip := f.tip(t); err == nil || out != "" || tip != f.parent {
+						t.Fatalf("got %q, %v with branch tip %s", out, err, tip)
+					}
+				})
+			}
+		})
 		t.Run("interrupted draft binds a missing download", func(t *testing.T) {
 			retryDir := t.TempDir()
 			const missingName = "optional.dmg"

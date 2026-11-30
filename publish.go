@@ -19,7 +19,7 @@ import (
 	"golang.org/x/mod/semver"
 )
 
-// publisher creates the tag only when the candidate and its downloads are verified.
+// publisher gates the cleanup commit on its parent’s CI and tags it after verifying the downloads.
 type publisher struct {
 	*candidate
 
@@ -33,10 +33,11 @@ func (m *publisher) publish(ctx context.Context, out io.Writer, workflow string)
 		return err
 	}
 	if state.release == nil || state.release.Draft {
-		if workflow != "" {
-			if err := m.requireCI(ctx, workflow); err != nil {
-				return err
-			}
+		if err := m.requireCI(ctx, workflow); err != nil {
+			return err
+		}
+		if err := gitRepository(m.repo.URL).advanceRelease(ctx, m.candidate, m.repo.DefaultBranchRef.Name); err != nil {
+			return err
 		}
 		if m.assets != nil && state.release == nil {
 			writeErr := m.write(ctx, nil, true)
@@ -95,7 +96,7 @@ func (m *publisher) write(ctx context.Context, existing *githubRelease, draft bo
 		payload["tag_name"] = m.version
 		payload["name"] = m.version
 		payload["body"] = string(m.body)
-		payload["target_commitish"] = m.sha
+		payload["target_commitish"] = m.releaseSHA
 		payload["prerelease"] = semver.Prerelease(m.version) != ""
 	} else {
 		method = "PATCH"
@@ -263,8 +264,8 @@ type releaseState struct {
 }
 
 func (s *releaseState) check(c *publisher) error {
-	if s.tagSHA != "" && s.tagSHA != c.sha {
-		return fmt.Errorf("tag %s points to %s, expected %s", c.version, s.tagSHA, c.sha)
+	if s.tagSHA != "" && s.tagSHA != c.releaseSHA {
+		return fmt.Errorf("tag %s points to %s, expected %s", c.version, s.tagSHA, c.releaseSHA)
 	}
 	r := s.release
 	switch {
@@ -272,8 +273,10 @@ func (s *releaseState) check(c *publisher) error {
 		return fmt.Errorf("tag %s already exists without a release", c.version)
 	case r == nil:
 		return nil
-	case r.Draft && r.Target != c.sha:
-		return fmt.Errorf("draft %s targets %q, expected %s", c.version, r.Target, c.sha)
+	case r.Draft && r.Target != c.releaseSHA:
+		return fmt.Errorf("draft %s targets %q, expected %s", c.version, r.Target, c.releaseSHA)
+	case r.Draft && s.tagSHA != "":
+		return fmt.Errorf("draft %s already has a tag", c.version)
 	case !r.Draft && s.tagSHA == "":
 		return fmt.Errorf("published release %s is missing its tag", c.version)
 	case r.Prerelease != (semver.Prerelease(c.version) != ""):
@@ -281,9 +284,6 @@ func (s *releaseState) check(c *publisher) error {
 	case strings.ReplaceAll(r.Body, "\r\n", "\n") != strings.ReplaceAll(string(c.body), "\r\n", "\n"):
 		return fmt.Errorf("release %s has different public notes", c.version)
 	case c.assets != nil:
-		if r.Draft && s.tagSHA != "" {
-			return fmt.Errorf("draft %s already has a tag", c.version)
-		}
 		missing, err := c.assets.missing(r.Assets)
 		if err != nil {
 			return err

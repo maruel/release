@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"net/url"
@@ -19,7 +20,7 @@ import (
 	"golang.org/x/mod/semver"
 )
 
-const usage = "usage: release preview vX.Y.Z [--commit FULL_SHA]\n       release start vX.Y.Z [--commit FULL_SHA]\n       release publish-module vX.Y.Z --commit FULL_SHA [--require-ci WORKFLOW]\n       release publish-assets vX.Y.Z --commit FULL_SHA --require-ci WORKFLOW --assets DIR\n       release check-ci vX.Y.Z --commit FULL_SHA --require-ci WORKFLOW"
+const usage = "usage: release preview vX.Y.Z [--commit FULL_SHA]\n       release start vX.Y.Z [--commit FULL_SHA]\n       release prepare vX.Y.Z --commit FULL_SHA --require-ci WORKFLOW\n       release publish-module vX.Y.Z --commit FULL_SHA --require-ci WORKFLOW\n       release publish-assets vX.Y.Z --commit FULL_SHA --release-commit RELEASE_SHA --require-ci WORKFLOW --assets DIR\n       release check-ci vX.Y.Z --commit FULL_SHA --require-ci WORKFLOW"
 
 var fullSHA = regexp.MustCompile("^[0-9a-fA-F]{40}$")
 
@@ -33,46 +34,52 @@ func main() {
 }
 
 func run(ctx context.Context, args []string, out io.Writer) error {
-	commands := []string{"preview", "start", "publish-module", "publish-assets", "check-ci"}
+	commands := []string{"preview", "start", "publish-module", "publish-assets", "check-ci", "prepare"}
 	if slices.Equal(args, []string{"--help"}) || (len(args) == 2 && slices.Contains(commands, args[0]) && args[1] == "--help") {
 		_, err := fmt.Fprintln(out, usage)
 		return err
 	}
-	var dir, workflow string
-	if len(args) != 0 && args[0] == "publish-assets" {
-		if len(args) != 8 || args[4] != "--require-ci" || args[6] != "--assets" || args[7] == "" {
-			return errors.New(usage)
-		}
-		dir = args[7]
-		args = args[:6]
-	}
-	if len(args) == 6 && slices.Contains([]string{"publish-module", "publish-assets", "check-ci"}, args[0]) && args[4] == "--require-ci" {
-		workflow = args[5]
-		if workflow == "" {
-			return errors.New("--require-ci requires a workflow filename")
-		}
-		args = args[:4]
-	}
-	if (len(args) != 2 && len(args) != 4) || !slices.Contains(commands, args[0]) {
+	if len(args) < 2 || !slices.Contains(commands, args[0]) {
 		return errors.New(usage)
 	}
-	if args[0] == "check-ci" && workflow == "" {
-		return errors.New("check-ci requires --require-ci WORKFLOW")
-	}
-	version := args[1]
+	action, version := args[0], args[1]
 	if version == "" || semver.Canonical(version) != version {
 		return fmt.Errorf("expected a full semantic version such as v1.2.3 or v1.2.3-rc.1, got %q", version)
 	}
-	var commit string
-	if len(args) == 4 {
-		if args[2] != "--commit" || !fullSHA.MatchString(args[3]) {
-			return fmt.Errorf("%s (--commit requires a 40-digit hexadecimal SHA)", usage)
+	flags := flag.NewFlagSet(action, flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	var commit, workflow, dir, built string
+	flags.Func("commit", "reviewed default-branch commit", func(s string) error {
+		if !fullSHA.MatchString(s) {
+			return errors.New("expected a full 40-digit hexadecimal SHA")
 		}
-		commit = strings.ToLower(args[3])
-	} else if args[0] != "preview" && args[0] != "start" {
-		return fmt.Errorf("%s requires --commit FULL_SHA", args[0])
+		commit = strings.ToLower(s)
+		return nil
+	})
+	publishing := action == "publish-module" || action == "publish-assets"
+	needsCI := publishing || action == "prepare" || action == "check-ci"
+	if needsCI {
+		flags.StringVar(&workflow, "require-ci", "", "push workflow filename")
 	}
-
+	if action == "publish-assets" {
+		flags.StringVar(&built, "release-commit", "", "SHA used to build the archives")
+		flags.StringVar(&dir, "assets", "", "staged downloads directory")
+	}
+	if err := flags.Parse(args[2:]); err != nil {
+		return err
+	}
+	if flags.NArg() != 0 {
+		return errors.New(usage)
+	}
+	if action == "publish-assets" && (dir == "" || !fullSHA.MatchString(built)) {
+		return fmt.Errorf("publish-assets requires --release-commit from prepare and --assets: %s", usage)
+	}
+	if needsCI && commit == "" {
+		return fmt.Errorf("%s requires --commit with a full 40-digit hexadecimal SHA", action)
+	}
+	if needsCI && workflow == "" {
+		return fmt.Errorf("%s requires --require-ci with a workflow filename", action)
+	}
 	origin, err := output(ctx, "git", "remote", "get-url", "origin")
 	if err != nil {
 		return fmt.Errorf("locate the checkout's origin: %w", err)
@@ -94,17 +101,41 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 		return fmt.Errorf("invalid GitHub repository path %q", u.Path)
 	}
 	repo.repositoryID = repositoryID{host: u.Hostname(), owner: owner, name: name}
+	if !publishing {
+		tip, err := repo.defaultTip(ctx)
+		if err != nil {
+			return err
+		}
+		if commit != "" && commit != tip {
+			return fmt.Errorf("selected commit %s is not the default branch tip %s; preview again", commit, tip)
+		}
+		commit = tip
+	}
 	c, err := repo.candidate(ctx, version, commit)
 	if err != nil {
 		return err
 	}
-	switch args[0] {
+	switch action {
 	case "start":
 		return repo.start(ctx, out, c)
-	case "publish-module", "publish-assets", "check-ci":
+	case "publish-module", "publish-assets", "check-ci", "prepare":
 		p := publisher{repo: &repo, candidate: c}
-		if args[0] == "check-ci" {
-			return p.requireCI(ctx, workflow)
+		if !publishing {
+			if err := p.requireCI(ctx, workflow); err != nil || action == "check-ci" {
+				return err
+			}
+		}
+		releaseSHA, err := gitRepository(repo.URL).releaseCommit(ctx, c)
+		if err != nil {
+			return err
+		}
+		c.releaseSHA = releaseSHA
+		if action == "prepare" {
+			_, err := fmt.Fprintln(out, releaseSHA)
+			return err
+		}
+		if built != "" && !strings.EqualFold(built, releaseSHA) {
+			return fmt.Errorf("archives built for %s, expected release commit %s", built, releaseSHA)
 		}
 		if dir != "" {
 			p.assets, err = loadAssets(dir)
@@ -127,10 +158,11 @@ type branch struct {
 }
 
 type candidate struct {
-	version string
-	sha     string
-	body    []byte
-	docs    []byte
+	releaseNotes
+
+	version    string
+	sha        string // Reviewed parent, source of notes and push CI.
+	releaseSHA string // Notes-only child used for the build and public tag.
 }
 
 type repository struct {
@@ -141,33 +173,33 @@ type repository struct {
 	LatestRelease    *releaseInfo `json:"latestRelease"`
 }
 
-func (r *repository) candidate(ctx context.Context, version, sha string) (*candidate, error) {
-	if sha == "" {
-		ref := r.DefaultBranchRef.Name
-		if ref == "" {
-			return nil, errors.New("the remote repository has no default branch")
-		}
-		data, err := output(ctx, "gh", "api", "--hostname", r.host, r.api()+"/commits/"+url.PathEscape(ref), "--jq", ".sha")
-		if err != nil {
-			return nil, fmt.Errorf("resolve published commit %s: %w", ref, err)
-		}
-		sha = strings.TrimSpace(string(data))
-		if !fullSHA.MatchString(sha) {
-			return nil, fmt.Errorf("unexpected commit %q for %s", sha, ref)
-		}
-	} else if err := r.checkPublished(ctx, sha); err != nil {
-		return nil, err
+func (r *repository) defaultTip(ctx context.Context) (string, error) {
+	ref := r.DefaultBranchRef.Name
+	if ref == "" {
+		return "", errors.New("the remote repository has no default branch")
 	}
+	data, err := output(ctx, "gh", "api", "--hostname", r.host, r.api()+"/commits/"+url.PathEscape("refs/heads/"+ref), "--jq", ".sha")
+	if err != nil {
+		return "", fmt.Errorf("resolve published commit %s: %w", ref, err)
+	}
+	sha := strings.TrimSpace(string(data))
+	if !fullSHA.MatchString(sha) {
+		return "", fmt.Errorf("unexpected commit %q for %s", sha, ref)
+	}
+	return sha, nil
+}
+
+func (r *repository) candidate(ctx context.Context, version, sha string) (*candidate, error) {
 	data, err := output(ctx, "gh", "api", "--hostname", r.host, "-H", "Accept: application/vnd.github.raw+json", r.api()+"/contents/RELEASE_NOTES.md?ref="+sha)
 	if err != nil {
 		return nil, fmt.Errorf("read RELEASE_NOTES.md at %s: %w", sha, err)
 	}
-	body, docs, err := splitNotes(data)
+	notes, err := parseNotes(data)
 	if err != nil {
 		return nil, fmt.Errorf("RELEASE_NOTES.md at %s: %w", sha, err)
 	}
 
-	return &candidate{version: version, sha: sha, body: body, docs: docs}, nil
+	return &candidate{version: version, sha: sha, releaseNotes: notes}, nil
 }
 
 func (r *repository) preview(ctx context.Context, out io.Writer, c *candidate) error {
@@ -207,9 +239,6 @@ func (r *repository) preview(ctx context.Context, out io.Writer, c *candidate) e
 }
 
 func (r *repository) start(ctx context.Context, out io.Writer, c *candidate) error {
-	if r.DefaultBranchRef.Name == "" {
-		return errors.New("the remote repository has no default branch")
-	}
 	const workflow = "release-start.yml"
 	data, err := output(ctx, "gh", "api", "--hostname", r.host, "--method", "POST",
 		"-H", "X-GitHub-Api-Version: 2026-03-10", r.api()+"/actions/workflows/"+workflow+"/dispatches",
@@ -236,34 +265,6 @@ func (id *repositoryID) api() string {
 	return "repos/" + url.PathEscape(id.owner) + "/" + url.PathEscape(id.name)
 }
 
-// GitHub's commit and contents endpoints also resolve commits from forks.
-// Ref.compare compares the candidate (head) to each product ref (base). A
-// candidate is published if it is equal to or behind a branch or tag.
-func (id *repositoryID) checkPublished(ctx context.Context, sha string) error {
-	const query = `query($owner: String!, $name: String!, $prefix: String!, $sha: String!, $endCursor: String) {
-	  repository(owner: $owner, name: $name) {
-	    refs(refPrefix: $prefix, first: 50, after: $endCursor) {
-	      nodes { compare(headRef: $sha) { status } }
-	      pageInfo { hasNextPage endCursor }
-	    }
-	  }
-	}`
-	for _, prefix := range []string{"refs/heads/", "refs/tags/"} {
-		data, err := output(ctx, "gh", "api", "graphql", "--hostname", id.host, "--paginate",
-			"-f", "query="+query, "-f", "owner="+id.owner, "-f", "name="+id.name, "-f", "sha="+sha, "-f", "prefix="+prefix,
-			"--jq", ".data.repository.refs.nodes[].compare.status")
-		if err != nil {
-			return fmt.Errorf("check %s against published %s: %w", sha, prefix, err)
-		}
-		for status := range strings.FieldsSeq(string(data)) {
-			if status == "IDENTICAL" || status == "BEHIND" {
-				return nil
-			}
-		}
-	}
-	return fmt.Errorf("commit %s is outside the history of published branches and tags in %s/%s/%s", sha, id.host, id.owner, id.name)
-}
-
 // output bounds memory for API responses, including a mistakenly oversized notes file.
 func output(ctx context.Context, program string, args ...string) ([]byte, error) {
 	return commandOutput(ctx, nil, program, args...)
@@ -274,6 +275,9 @@ func commandOutput(ctx context.Context, stdin io.Reader, program string, args ..
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, program, args...) // #nosec G702 -- Callers select git or gh by literal name and pass values as separate arguments.
+	if program == "git" {
+		cmd.Env = gitEnvironment()
+	}
 	cmd.Stdin = stdin
 	cmd.Stderr = os.Stderr
 	r, err := cmd.StdoutPipe()

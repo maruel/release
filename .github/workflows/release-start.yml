@@ -9,7 +9,7 @@ on:
         required: true
         type: string
       commit:
-        description: Full published commit SHA to release
+        description: Reviewed SHA at the tip of the default branch
         required: true
         type: string
 
@@ -42,7 +42,7 @@ jobs:
         with:
           go-version-file: go.mod
           cache: false
-      - name: Check push CI and publish the module
+      - name: Check push CI, trim pending notes and publish the module
         env:
           GH_TOKEN: ${{ github.token }}
         run: >-
