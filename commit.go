@@ -41,14 +41,14 @@ func (r gitRepository) releaseCommit(ctx context.Context, c *candidate) (string,
 			continue
 		}
 		header, name, _ := bytes.Cut(entry, []byte{'\t'})
-		if string(name) == "RELEASE_NOTES.md" {
+		if string(name) == notesFile {
 			mode, _, _ := bytes.Cut(header, []byte{' '})
 			switch string(mode) {
 			case "100644", "100755":
 			default:
-				return "", errors.New("RELEASE_NOTES.md must be a regular file")
+				return "", fmt.Errorf("%s must be a regular file", notesFile)
 			}
-			fmt.Fprintf(&tree, "%s blob %s\tRELEASE_NOTES.md", mode, bytes.TrimSpace(blob))
+			fmt.Fprintf(&tree, "%s blob %s\t%s", mode, bytes.TrimSpace(blob), notesFile)
 			found = true
 		} else {
 			tree.Write(entry)
@@ -56,7 +56,7 @@ func (r gitRepository) releaseCommit(ctx context.Context, c *candidate) (string,
 		tree.WriteByte(0)
 	}
 	if !found {
-		return "", errors.New("selected commit is missing RELEASE_NOTES.md")
+		return "", fmt.Errorf("selected commit is missing %s", notesFile)
 	}
 	root, err := commandOutput(ctx, &tree, "git", "mktree", "-z")
 	if err != nil {

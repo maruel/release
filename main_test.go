@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -132,6 +133,42 @@ func runWithGH(t *testing.T, args []string, steps ...ghStep) (string, error) {
 }
 
 func TestRun(t *testing.T) {
+	t.Run("check working copy offline", func(t *testing.T) {
+		t.Setenv("PATH", t.TempDir())
+		check := func() error { return run(t.Context(), []string{"check"}, io.Discard) }
+		const title = "# Pending release notes\r\n"
+		t.Run("valid", func(t *testing.T) {
+			t.Chdir(t.TempDir())
+			for _, src := range []string{title, title + "\r\n- A pending change.\r\n"} {
+				if err := os.WriteFile(notesFile, []byte(src), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := check(); err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
+		t.Run("error", func(t *testing.T) {
+			t.Chdir(t.TempDir())
+			if err := check(); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("missing file: %v", err)
+			}
+			for _, tc := range []struct{ src, diagnostic string }{
+				{title + "\r\n## Fixes\r\n\r\n## Features\r\n- New.", "RELEASE_NOTES.md:3: add release notes to empty section \"Fixes\""},
+				{title + "\n- Change.\n\n##\n", "RELEASE_NOTES.md:5: give each heading a name"},
+				{title + "\n- Change.\n\n##Documentation updates\n", "RELEASE_NOTES.md:5: use '## Documentation updates' for the documentation queue"},
+				{title + "\n\n<!-- TODO -->", "RELEASE_NOTES.md:4: remove placeholder content to leave the pending title alone, or add public release notes"},
+				{title + "\n- Change.\n\xff", "RELEASE_NOTES.md:4: write release notes as UTF-8 text without NUL bytes"},
+			} {
+				if err := os.WriteFile(notesFile, []byte(tc.src), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := check(); err == nil || err.Error() != tc.diagnostic {
+					t.Fatalf("got %v, want %s", err, tc.diagnostic)
+				}
+			}
+		})
+	})
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -277,6 +314,7 @@ Start command
 			{"stale build", []string{"prepare", version, "--commit", historySHA, "--require-ci", "ci.yml"}, []ghStep{repo, tipStep(defaultSHA)}, "not the default branch tip"},
 			{"workflow unavailable", start, append(slices.Clone(pinned), failedDispatch), "before retrying"},
 			{"dispatch response lost", start, append(slices.Clone(pinned), noURL), "before retrying"},
+			{"title-only release", start, []ghStep{repo, tipStep(historySHA), notesStep(historySHA, "# Pending release notes\n")}, "add public release notes"},
 			{"empty public notes", start, []ghStep{repo, tipStep(historySHA), notesStep(historySHA, "# Pending release notes\n\n## Documentation updates\n- Guide only.")}, "add public release notes"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {

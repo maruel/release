@@ -20,7 +20,7 @@ import (
 	"golang.org/x/mod/semver"
 )
 
-const usage = "usage: release preview vX.Y.Z [--commit FULL_SHA]\n       release start vX.Y.Z [--commit FULL_SHA]\n       release prepare vX.Y.Z --commit FULL_SHA --require-ci WORKFLOW\n       release publish-module vX.Y.Z --commit FULL_SHA --require-ci WORKFLOW\n       release publish-assets vX.Y.Z --commit FULL_SHA --release-commit RELEASE_SHA --require-ci WORKFLOW --assets DIR\n       release check-ci vX.Y.Z --commit FULL_SHA --require-ci WORKFLOW"
+const usage = "usage: release check\n       release preview vX.Y.Z [--commit FULL_SHA]\n       release start vX.Y.Z [--commit FULL_SHA]\n       release prepare vX.Y.Z --commit FULL_SHA --require-ci WORKFLOW\n       release publish-module vX.Y.Z --commit FULL_SHA --require-ci WORKFLOW\n       release publish-assets vX.Y.Z --commit FULL_SHA --release-commit RELEASE_SHA --require-ci WORKFLOW --assets DIR\n       release check-ci vX.Y.Z --commit FULL_SHA --require-ci WORKFLOW"
 
 var fullSHA = regexp.MustCompile("^[0-9a-fA-F]{40}$")
 
@@ -34,15 +34,25 @@ func main() {
 }
 
 func run(ctx context.Context, args []string, out io.Writer) error {
-	commands := []string{"preview", "start", "publish-module", "publish-assets", "check-ci", "prepare"}
-	if slices.Equal(args, []string{"--help"}) || (len(args) == 2 && slices.Contains(commands, args[0]) && args[1] == "--help") {
+	if len(args) == 0 {
+		return errors.New(usage)
+	}
+	action := args[0]
+	commands := []string{"check", "preview", "start", "publish-module", "publish-assets", "check-ci", "prepare"}
+	if slices.Equal(args, []string{"--help"}) || (slices.Contains(commands, action) && slices.Equal(args[1:], []string{"--help"})) {
 		_, err := fmt.Fprintln(out, usage)
 		return err
 	}
-	if len(args) < 2 || !slices.Contains(commands, args[0]) {
+	if action == "check" {
+		if len(args) != 1 {
+			return errors.New("usage: release check")
+		}
+		return checkNotes()
+	}
+	if len(args) < 2 || !slices.Contains(commands, action) {
 		return errors.New(usage)
 	}
-	action, version := args[0], args[1]
+	version := args[1]
 	if version == "" || semver.Canonical(version) != version {
 		return fmt.Errorf("expected a full semantic version such as v1.2.3 or v1.2.3-rc.1, got %q", version)
 	}
@@ -190,15 +200,18 @@ func (r *repository) defaultTip(ctx context.Context) (string, error) {
 }
 
 func (r *repository) candidate(ctx context.Context, version, sha string) (*candidate, error) {
-	data, err := output(ctx, "gh", "api", "--hostname", r.host, "-H", "Accept: application/vnd.github.raw+json", r.api()+"/contents/RELEASE_NOTES.md?ref="+sha)
+	data, err := output(ctx, "gh", "api", "--hostname", r.host, "-H", "Accept: application/vnd.github.raw+json", r.api()+"/contents/"+notesFile+"?ref="+sha)
 	if err != nil {
-		return nil, fmt.Errorf("read RELEASE_NOTES.md at %s: %w", sha, err)
+		return nil, fmt.Errorf("read %s at %s: %w", notesFile, sha, err)
 	}
 	notes, err := parseNotes(data)
 	if err != nil {
-		return nil, fmt.Errorf("RELEASE_NOTES.md at %s: %w", sha, err)
+		return nil, fmt.Errorf("commit %s: %w", sha, err)
 	}
 
+	if len(notes.body) == 0 {
+		return nil, fmt.Errorf("commit %s: %s:1: add public release notes below the pending title", sha, notesFile)
+	}
 	return &candidate{version: version, sha: sha, releaseNotes: notes}, nil
 }
 
@@ -265,13 +278,14 @@ func (id *repositoryID) api() string {
 	return "repos/" + url.PathEscape(id.owner) + "/" + url.PathEscape(id.name)
 }
 
+const maxReadSize = 4 << 20
+
 // output bounds memory for API responses, including a mistakenly oversized notes file.
 func output(ctx context.Context, program string, args ...string) ([]byte, error) {
 	return commandOutput(ctx, nil, program, args...)
 }
 
 func commandOutput(ctx context.Context, stdin io.Reader, program string, args ...string) ([]byte, error) {
-	const limit = 4 << 20
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, program, args...) // #nosec G702 -- Callers select git or gh by literal name and pass values as separate arguments.
@@ -287,9 +301,9 @@ func commandOutput(ctx context.Context, stdin io.Reader, program string, args ..
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
-	data, err := io.ReadAll(io.LimitReader(r, limit+1))
-	if len(data) > limit {
-		err = fmt.Errorf("%s output exceeds %d bytes", program, limit)
+	data, err := io.ReadAll(io.LimitReader(r, maxReadSize+1))
+	if len(data) > maxReadSize {
+		err = fmt.Errorf("%s output exceeds %d bytes", program, maxReadSize)
 	}
 	if err != nil {
 		cancel()

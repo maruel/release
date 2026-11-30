@@ -46,6 +46,11 @@ and the queued edits. Use that exact heading so the tool can exclude the
 queue from the GitHub release body. A file containing only its title is the
 empty template. Releasing requires at least one public note.
 
+Run `release check` from the product root to validate the working copy offline.
+It accepts the empty template and reports the file and line of a formatting
+error. In projects that pin the tool, use `go tool release check` in
+`make verify`.
+
 ## Start the release
 
 To release the current tip of the default branch on `origin`, run:
@@ -139,7 +144,7 @@ to create and publish the cleanup commit.
 
 ## Development
 
-Run `make verify` for the Go and GitHub Actions lint checks and `make test` for the CLI tests.
+Run `make verify` to check the pending notes and lint Go and GitHub Actions. Run `make test` for the CLI tests.
 The first lint run uses the golangci-lint tool pinned in `go.mod` to build
 the checker with `go tool golangci-lint custom`. The checker includes the
 `methodfilecheck` and `commentcheck` plugins and is cached under `.cache/`.

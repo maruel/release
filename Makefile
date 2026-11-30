@@ -10,7 +10,7 @@ LINTER := $(LINT_DIR)/custom-gcl$(shell go env GOEXE)
 .PHONY: help fix verify test
 help:
 	@printf '%s\n' 'make fix     Format Go and apply lint fixes' \
-		'make verify  Check formatting, lint, and module metadata (builds the linter on first use)' \
+		'make verify  Check release notes, formatting, lint, and module metadata (builds the linter on first use)' \
 		'make test    Run the Go tests'
 
 $(LINTER):
@@ -26,6 +26,7 @@ fix: $(LINTER)
 	@$(LINTER) run --fix ./...
 
 verify: $(LINTER)
+	@go run . check
 	@go mod tidy -diff
 	@$(LINTER) run ./...
 	@go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12

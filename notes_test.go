@@ -19,6 +19,7 @@ func TestParseNotes(t *testing.T) {
 			}
 		})
 		for _, tc := range []struct{ name, input, body, docs, template string }{
+			{"empty template", title, "", "", title},
 			{"nested examples", title + "\n" + example + "\n\n## Documentation updates ##\n\n" + queue + "\n", example, queue, title},
 			{"BOM and CRLF", crlf + "\r\n## Upgrading\r\n\r\n- First\r\n  second.\r\n", "## Upgrading\r\n\r\n- First\r\n  second.", "", crlf},
 			{"unsectioned release CLI notes", title + "\n- Install the release tool.\n  Use it from the product checkout.\n", "- Install the release tool.\n  Use it from the product checkout.", "", title},
@@ -44,7 +45,6 @@ func TestParseNotes(t *testing.T) {
 			{"blank before title", "\n" + title + "- Faster.", "start the file"},
 			{"wrong title", "# Release notes\n\n- Faster.", "start the file"},
 			{"two titles", title + "\nFirst.\n\n# New notes\n- More.", "only level-one heading"},
-			{"empty template", title, "add public release notes"},
 			{"empty heading", title + "##\nText.", "give each heading a name"},
 			{"comment only", title + "<!-- Add a bullet. -->", "add public release notes"},
 			{"empty list", title + "## Fixes\n-\n", "empty section"},

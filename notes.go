@@ -2,11 +2,13 @@ package main
 
 import (
 	"bytes"
-	"errors"
 	"fmt"
+	"io"
+	"os"
 	"regexp"
 	"slices"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/yuin/goldmark"
@@ -20,6 +22,25 @@ type releaseNotes struct {
 	template []byte
 }
 
+const notesFile = "RELEASE_NOTES.md"
+
+func checkNotes() error {
+	file, err := os.Open(notesFile)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = file.Close() }()
+	src, err := io.ReadAll(io.LimitReader(file, maxReadSize+1))
+	if err != nil {
+		return err
+	}
+	if len(src) > maxReadSize {
+		return fmt.Errorf("%s exceeds %d bytes", notesFile, maxReadSize)
+	}
+	_, err = parseNotes(src)
+	return err
+}
+
 // These spellings are easy to mistake for the private queue. Other public
 // section names remain the author's choice.
 var docsHeading = regexp.MustCompile(`(?i)^(documentation|docs?)[[:space:]_-]*updates?[:.]?$`)
@@ -27,14 +48,24 @@ var docsHeading = regexp.MustCompile(`(?i)^(documentation|docs?)[[:space:]_-]*up
 // parseNotes keeps the original Markdown for the release body and the guide
 // queue. Only headings directly inside the document can delimit a section.
 func parseNotes(src []byte) (releaseNotes, error) {
-	if !utf8.Valid(src) || bytes.IndexByte(src, 0) >= 0 {
-		return releaseNotes{}, errors.New("release notes must be UTF-8 text")
+	lineNum := 0
+	for line := range bytes.Lines(src) {
+		lineNum++
+		if !utf8.Valid(line) || bytes.IndexByte(line, 0) >= 0 {
+			return releaseNotes{}, fmt.Errorf("%s:%d: write release notes as UTF-8 text without NUL bytes", notesFile, lineNum)
+		}
 	}
 	title, markdown, _ := bytes.Cut(src, []byte("\n"))
 	title = bytes.TrimPrefix(title, []byte("\xef\xbb\xbf"))
 	phrase, pending := strings.CutPrefix(strings.TrimRight(string(title), " \t\r"), "# Pending ")
 	if !pending || (phrase != "release notes" && !strings.HasSuffix(phrase, " release notes")) {
-		return releaseNotes{}, errors.New("start the file with '# Pending release notes' or '# Pending <project> release notes'")
+		return releaseNotes{}, fmt.Errorf("%s:1: start the file with '# Pending release notes' or '# Pending <project> release notes'", notesFile)
+	}
+	template := src[:len(src)-len(markdown)]
+	// Goldmark offsets are relative to the Markdown following the title.
+	at := func(pos int, message string) error {
+		line := 2 + bytes.Count(markdown[:pos], []byte{'\n'})
+		return fmt.Errorf("%s:%d: %s", notesFile, line, message)
 	}
 	doc := goldmark.DefaultParser().Parse(text.NewReader(markdown))
 	const queue = "Documentation updates"
@@ -42,6 +73,7 @@ func parseNotes(src []byte) (releaseNotes, error) {
 	var guide []byte
 	var sections []string
 	section := ""
+	sectionPos := 0
 	content := false
 	for n := doc.FirstChild(); n != nil; n = n.NextSibling() {
 		h, ok := n.(*ast.Heading)
@@ -53,7 +85,7 @@ func parseNotes(src []byte) (releaseNotes, error) {
 					seg := para.Lines().At(i)
 					line := strings.TrimSpace(string(seg.Value(markdown)))
 					if name := strings.TrimLeft(line, "#"); name != line && docsHeading.MatchString(name) {
-						return releaseNotes{}, fmt.Errorf("use '## %s' for the documentation queue", queue)
+						return releaseNotes{}, at(seg.Start, "use '## Documentation updates' for the documentation queue")
 					}
 				}
 			}
@@ -61,15 +93,15 @@ func parseNotes(src []byte) (releaseNotes, error) {
 			continue
 		}
 		if h.Level == 1 {
-			return releaseNotes{}, errors.New("the pending title must be the only level-one heading")
+			return releaseNotes{}, at(h.Pos(), "the pending title must be the only level-one heading")
 		}
 		if h.Lines().Len() == 0 {
-			return releaseNotes{}, errors.New("give each heading a name")
+			return releaseNotes{}, at(h.Pos(), "give each heading a name")
 		}
 		seg := h.Lines().At(0)
 		name := string(bytes.TrimSpace(seg.Value(markdown)))
 		if docsHeading.MatchString(name) && (name != queue || h.Level != 2) {
-			return releaseNotes{}, fmt.Errorf("use '## %s' for the documentation queue", queue)
+			return releaseNotes{}, at(seg.Start, "use '## Documentation updates' for the documentation queue")
 		}
 		if h.Level != 2 {
 			continue
@@ -77,43 +109,47 @@ func parseNotes(src []byte) (releaseNotes, error) {
 		first := bytes.LastIndexByte(markdown[:seg.Start], '\n') + 1
 		marker := strings.TrimSpace(string(markdown[first:seg.Start]))
 		if marker != "##" || h.Lines().Len() != 1 {
-			return releaseNotes{}, errors.New("start each section heading with '## '")
+			return releaseNotes{}, at(h.Pos(), "start each section heading with '## '")
 		}
 		for child := h.FirstChild(); child != nil; child = child.NextSibling() {
 			if _, plain := child.(*ast.Text); !plain {
-				return releaseNotes{}, errors.New("use plain text for section names")
+				return releaseNotes{}, at(h.Pos(), "use plain text for section names")
 			}
 		}
 		key := strings.ToLower(strings.Join(strings.Fields(name), " "))
 		if slices.Contains(sections, key) {
-			return releaseNotes{}, fmt.Errorf("duplicate section %q", name)
+			return releaseNotes{}, at(h.Pos(), fmt.Sprintf("duplicate section %q", name))
 		}
 		if section == queue {
-			return releaseNotes{}, errors.New("put Documentation updates after all public sections")
+			return releaseNotes{}, at(h.Pos(), "put Documentation updates after all public sections")
 		}
 		if !content && section != "" {
-			return releaseNotes{}, fmt.Errorf("add release notes to empty section %q", section)
+			return releaseNotes{}, at(sectionPos, fmt.Sprintf("add release notes to empty section %q", section))
 		}
 		if name == queue {
 			if !content {
-				return releaseNotes{}, errors.New("add public release notes before the documentation updates")
+				return releaseNotes{}, at(h.Pos(), "add public release notes before the documentation updates")
 			}
 			bodyEnd = first
 			_, guide, _ = bytes.Cut(markdown[first:], []byte("\n"))
 		}
 		sections = append(sections, key)
-		section, content = name, false
+		section, sectionPos, content = name, h.Pos(), false
 	}
 	if !content {
 		if section != "" {
-			return releaseNotes{}, fmt.Errorf("add release notes to empty section %q", section)
+			return releaseNotes{}, at(sectionPos, fmt.Sprintf("add release notes to empty section %q", section))
 		}
-		return releaseNotes{}, errors.New("add public release notes below the pending title")
+		first := bytes.IndexFunc(markdown, func(r rune) bool { return !unicode.IsSpace(r) })
+		if first < 0 {
+			return releaseNotes{template: template}, nil
+		}
+		return releaseNotes{}, at(first, "remove placeholder content to leave the pending title alone, or add public release notes")
 	}
 	return releaseNotes{
 		body:     bytes.Trim(markdown[:bodyEnd], "\r\n"),
 		docs:     bytes.Trim(guide, "\r\n"),
-		template: src[:len(src)-len(markdown)],
+		template: template,
 	}, nil
 }
 
