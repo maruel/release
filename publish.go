@@ -19,6 +19,8 @@ import (
 	"golang.org/x/mod/semver"
 )
 
+var errNoCIRun = errors.New("no push CI run")
+
 // publisher gates the cleanup commit on its parent’s CI and tags it after verifying the downloads.
 type publisher struct {
 	*candidate
@@ -136,28 +138,23 @@ func (m *publisher) requireCI(ctx context.Context, workflow string) error {
 		return fmt.Errorf("version %s requires module %s; candidate declares %q", m.version, want, got)
 	}
 
-	path := r.api() + "/actions/workflows/" + url.PathEscape(workflow) + "/runs?event=push&branch=" + url.QueryEscape(r.releaseBranch) + "&head_sha=" + m.sha + "&per_page=1"
 	deadline := time.Now().Add(time.Minute)
 	var seen bool
-	var waitingURL string
+	var last ciRun
 	for time.Now().Before(deadline) {
-		// Bound the API call as well as the time between polls.
+		// Bound the API calls as well as the time between polls.
 		pollCtx, cancel := context.WithDeadline(ctx, deadline)
-		data, err := output(pollCtx, "gh", "api", "--hostname", r.host, path, "--jq", ".workflow_runs[0] // empty")
+		run, err := m.findCIRun(pollCtx, workflow)
 		cause := pollCtx.Err()
 		cancel()
-		if err != nil {
-			return fmt.Errorf("look up %s push CI at %s: %w", workflow, m.sha, errors.Join(err, cause))
-		}
-		if len(bytes.TrimSpace(data)) == 0 {
+		switch {
+		case errors.Is(err, errNoCIRun):
 			if seen {
-				return fmt.Errorf("%s push CI run disappeared for %s: %s", workflow, m.sha, waitingURL)
+				return fmt.Errorf("%s push CI run disappeared for %s: %s", workflow, m.sha, last.URL)
 			}
-		} else {
-			var run ciRun
-			if err := json.Unmarshal(data, &run); err != nil {
-				return fmt.Errorf("read %s push CI run: %w", workflow, err)
-			}
+		case err != nil:
+			return fmt.Errorf("look up %s push CI at %s: %w", workflow, m.sha, errors.Join(err, cause))
+		default:
 			switch run.Status {
 			case "completed":
 				if run.Conclusion != "success" {
@@ -169,10 +166,10 @@ func (m *publisher) requireCI(ctx context.Context, workflow string) error {
 					deadline = time.Now().Add(time.Hour)
 					seen = true
 				}
-				if run.URL != waitingURL {
+				if run.URL != last.URL {
 					fmt.Fprintln(os.Stderr, "Waiting for", workflow, run.URL)
-					waitingURL = run.URL
 				}
+				last = *run
 			default:
 				return fmt.Errorf("unexpected %s push CI status %q: %s", workflow, run.Status, run.URL)
 			}
@@ -184,9 +181,43 @@ func (m *publisher) requireCI(ctx context.Context, workflow string) error {
 		}
 	}
 	if seen {
-		return fmt.Errorf("waiting for %s push CI at %s (%s): %w", workflow, m.sha, waitingURL, context.DeadlineExceeded)
+		return fmt.Errorf("%s push CI at %s still %s after an hour: %s", workflow, m.sha, last.Status, last.URL)
 	}
-	return fmt.Errorf("no %s push CI run for %s on %s: %w", workflow, m.sha, r.releaseBranch, context.DeadlineExceeded)
+	return fmt.Errorf("no %s push CI run for %s on %s within a minute; push the commit to %s or check %s",
+		workflow, m.sha, r.releaseBranch, r.releaseBranch, r.URL+"/actions/workflows/"+url.PathEscape(workflow))
+}
+
+// findCIRun returns the newest push run of workflow for the candidate on the release branch, or errNoCIRun.
+//
+// GitHub serves filtered run listings from an index that can lag by many
+// minutes: on 2026-12-02 a completed push run stayed missing from every
+// event, branch, head_sha, or created filter for over ten minutes while the
+// unfiltered listing returned it. Scan the unfiltered recent runs first, then
+// fall back to the filtered query for a commit older than that page.
+func (m *publisher) findCIRun(ctx context.Context, workflow string) (*ciRun, error) {
+	r := m.repo
+	path := r.api() + "/actions/workflows/" + url.PathEscape(workflow) + "/runs?"
+	for _, query := range []string{
+		"per_page=100",
+		"event=push&branch=" + url.QueryEscape(r.releaseBranch) + "&head_sha=" + m.sha + "&per_page=100",
+	} {
+		data, err := output(ctx, "gh", "api", "--hostname", r.host, path+query, "--jq",
+			"[.workflow_runs[] | {event, head_branch, head_sha, status, conclusion, html_url}]")
+		if err != nil {
+			return nil, err
+		}
+		var runs []ciRun
+		if err := json.Unmarshal(data, &runs); err != nil {
+			return nil, fmt.Errorf("read %s push CI runs: %w", workflow, err)
+		}
+		// GitHub lists the newest run first.
+		for i := range runs {
+			if run := &runs[i]; run.Event == "push" && run.HeadBranch == r.releaseBranch && run.HeadSHA == m.sha {
+				return run, nil
+			}
+		}
+	}
+	return nil, errNoCIRun
 }
 
 func (m *publisher) lookup(ctx context.Context) (*releaseState, error) {
@@ -236,6 +267,9 @@ func (m *publisher) lookup(ctx context.Context) (*releaseState, error) {
 }
 
 type ciRun struct {
+	Event      string `json:"event"`
+	HeadBranch string `json:"head_branch"`
+	HeadSHA    string `json:"head_sha"`
 	Status     string `json:"status"`
 	Conclusion string `json:"conclusion"`
 	URL        string `json:"html_url"`

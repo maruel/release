@@ -89,7 +89,7 @@ func testPublishModule(t *testing.T) {
 	guarded := []string{"publish-module", version, "--commit", f.parent, "--require-ci", "check.yml"}
 	module := ghStep{Args: []string{api + "/contents/go.mod?ref=" + f.parent}, Output: "module github.com/example/product"}
 	ci := func(status, conclusion string) ghStep {
-		return ghStep{Args: []string{api + "/actions/workflows/check.yml/runs?event=push&branch=trunk&head_sha=" + f.parent + "&per_page=1"}, Output: fmt.Sprintf(`{"status":%q,"conclusion":%q,"html_url":"https://github.com/example/product/actions/runs/3"}`, status, conclusion)}
+		return recentRunsStep("check.yml", workflowRun("push", "trunk", f.parent, status, conclusion))
 	}
 	success := ci("completed", "success")
 
@@ -104,8 +104,8 @@ func testPublishModule(t *testing.T) {
 			commitGit(t, ".", "push", "-q", f.remote, reviewed+":"+ref)
 			steps := append(f.candidateSteps(`{"tagName":"v2.0.0"}`), releasesStep("v2.0.0", version),
 				compareStep("v2.0.0", reviewed, "diverged"), compareStep(version, reviewed, "ahead"), lookup(v, "{}"), module)
-			branchCI := success
-			branchCI.Args = []string{strings.Replace(success.Args[0], "branch=trunk", "branch=fix%2Ftimeout", 1)}
+			// The trunk run of the same commit does not vouch for the release branch.
+			branchCI := recentRunsStep("check.yml", workflowRun("push", "trunk", reviewed, "completed", "success"), workflowRun("push", branchName, reviewed, "completed", "success"))
 			text := body + "\n\n[Full Changelog](" + repoURL + "/compare/" + version + "..." + v + ")"
 			steps = append(steps, branchCI, create(v, false, "false", text), publicRef(v), details(v, child, text, "[]", false, false))
 			got, err := runWithGH(t, []string{"publish-module", v, "--branch", branchName, "--commit", reviewed, "--require-ci", "check.yml"}, steps...)
@@ -178,9 +178,7 @@ func testPublishModule(t *testing.T) {
 				t.Fatalf("got %q, %v with default branch %s", out, err, tip)
 			}
 		})
-		missing := success
-		missing.Output = ""
-		denied := missing
+		denied := recentRunsStep("check.yml")
 		denied.Fail = true
 		wrongModule := module
 		wrongModule.Output += "/v2"

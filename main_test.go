@@ -2,11 +2,11 @@ package main
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -102,6 +102,22 @@ func runGHStep(args []string) int {
 
 func repoStep(latest string) ghStep {
 	return ghStep{Args: []string{"repo", "view", "--", repoURL}, Output: `{"url":"` + repoURL + `","defaultBranchRef":{"name":"trunk"},"latestRelease":` + latest + `}`}
+}
+
+// recentRunsStep answers the unfiltered run listing of workflow with runs, newest first.
+func recentRunsStep(workflow string, runs ...string) ghStep {
+	return ghStep{Args: []string{api + "/actions/workflows/" + workflow + "/runs?per_page=100"}, Output: "[" + strings.Join(runs, ",") + "]"}
+}
+
+// pushRunsStep answers the filtered push run listing of workflow for sha on branch.
+func pushRunsStep(workflow, branch, sha string, runs ...string) ghStep {
+	query := "event=push&branch=" + url.QueryEscape(branch) + "&head_sha=" + sha + "&per_page=100"
+	return ghStep{Args: []string{api + "/actions/workflows/" + workflow + "/runs?" + query}, Output: "[" + strings.Join(runs, ",") + "]"}
+}
+
+// workflowRun is one run as the projected listing reports it.
+func workflowRun(event, branch, sha, status, conclusion string) string {
+	return fmt.Sprintf(`{"event":%q,"head_branch":%q,"head_sha":%q,"status":%q,"conclusion":%q,"html_url":"https://github.com/example/product/actions/runs/3"}`, event, branch, sha, status, conclusion)
 }
 
 func tipStep(sha string) ghStep {
@@ -217,7 +233,7 @@ func TestRun(t *testing.T) {
 		calls = slices.Insert(calls, 1, tipStep(f.parent))
 		calls = append(calls,
 			ghStep{Args: []string{api + "/contents/go.mod?ref=" + f.parent}, Output: "module github.com/example/product"},
-			ghStep{Args: []string{api + "/actions/workflows/check.yml/runs?event=push&branch=trunk&head_sha=" + f.parent + "&per_page=1"}, Output: `{"status":"completed","conclusion":"success"}`},
+			recentRunsStep("check.yml", workflowRun("push", "trunk", f.parent, "completed", "success")),
 		)
 		out, err := runWithGH(t, []string{"prepare", version, "--commit", f.parent, "--require-ci", "check.yml"}, calls...)
 		if err != nil {
@@ -334,11 +350,14 @@ Start command
 	t.Run("check-ci", func(t *testing.T) {
 		args := []string{"check-ci", version, "--commit", historySHA, "--require-ci", "test.yml"}
 		module := ghStep{Args: []string{api + "/contents/go.mod?ref=" + historySHA}, Output: "module github.com/example/product"}
-		ci := ghStep{Args: []string{api + "/actions/workflows/test.yml/runs?event=push&branch=trunk&head_sha=" + historySHA + "&per_page=1"}, Output: `{"status":"completed","conclusion":"success"}`}
-		missing := ci
-		missing.Output = ""
-		queued := ci
-		queued.Output = `{"status":"queued","html_url":"https://example.com/run"}`
+		run := func(status, conclusion string) string {
+			return workflowRun("push", "trunk", historySHA, status, conclusion)
+		}
+		ci := recentRunsStep("test.yml", run("completed", "success"))
+		queued := recentRunsStep("test.yml", run("queued", ""))
+		// Runs of the same commit from another event or branch never count.
+		decoys := recentRunsStep("test.yml", workflowRun("workflow_dispatch", "trunk", historySHA, "completed", "success"), workflowRun("push", "fix", historySHA, "completed", "success"))
+		missing := []ghStep{decoys, pushRunsStep("test.yml", "trunk", historySHA)}
 		t.Run("valid", func(t *testing.T) {
 			t.Run("completed", func(t *testing.T) {
 				out, err := runWithGH(t, args, append(slices.Clone(candidate), module, ci)...)
@@ -346,9 +365,18 @@ Start command
 					t.Fatalf("got %q, %v", out, err)
 				}
 			})
+			t.Run("older than the recent runs", func(t *testing.T) {
+				older := pushRunsStep("test.yml", "trunk", historySHA, run("completed", "success"))
+				out, err := runWithGH(t, args, append(slices.Clone(candidate), module, decoys, older)...)
+				if err != nil || out != "" {
+					t.Fatalf("got %q, %v", out, err)
+				}
+			})
 			t.Run("newly pushed workflow appears", func(t *testing.T) {
 				synctest.Test(t, func(t *testing.T) {
-					got, err := runWithGH(t, args, append(slices.Clone(candidate), module, missing, queued, ci)...)
+					steps := append(slices.Clone(candidate), module)
+					steps = append(append(steps, missing...), queued, ci)
+					got, err := runWithGH(t, args, steps...)
 					if err != nil || got != "" {
 						t.Fatalf("got %q, %v", got, err)
 					}
@@ -360,16 +388,17 @@ Start command
 				name     string
 				polls    []ghStep
 				duration time.Duration
+				want     string
 			}{
-				{"missing after one minute", slices.Repeat([]ghStep{missing}, 6), time.Minute},
-				{"queued for one hour after discovery", append([]ghStep{missing}, slices.Repeat([]ghStep{queued}, 360)...), 10*time.Second + time.Hour},
+				{"missing after one minute", slices.Repeat(missing, 6), time.Minute, "no test.yml push CI run for " + historySHA + " on trunk within a minute; push the commit to trunk or check " + repoURL + "/actions/workflows/test.yml"},
+				{"queued for one hour after discovery", append(slices.Clone(missing), slices.Repeat([]ghStep{queued}, 360)...), 10*time.Second + time.Hour, "test.yml push CI at " + historySHA + " still queued after an hour: https://github.com/example/product/actions/runs/3"},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
 					synctest.Test(t, func(t *testing.T) {
 						since := time.Now()
 						steps := append(slices.Clone(candidate), module)
 						out, err := runWithGH(t, args, append(steps, tc.polls...)...)
-						if !errors.Is(err, context.DeadlineExceeded) || out != "" || time.Since(since) != tc.duration {
+						if err == nil || err.Error() != tc.want || out != "" || time.Since(since) != tc.duration {
 							t.Fatalf("got %q, %v after %v", out, err, time.Since(since))
 						}
 					})
