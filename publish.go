@@ -194,6 +194,13 @@ func (m *publisher) requireCI(ctx context.Context, workflow string) error {
 // event, branch, head_sha, or created filter for over ten minutes while the
 // unfiltered listing returned it. Scan the unfiltered recent runs first, then
 // fall back to the filtered query for a commit older than that page.
+//
+// TODO: A run both missing from the lagging index and older than the 100
+// newest runs of workflow is not found; no release has hit this yet. If one
+// does, replace the two single-page queries with an iter.Seq2[ciRun, error]
+// that follows the Link rel="next" header (gh api --include) page by page,
+// stops when the caller finds a match, and caps the pages per poll: requireCI
+// polls every 10s for up to an hour, and a missing run scans every page.
 func (m *publisher) findCIRun(ctx context.Context, workflow string) (*ciRun, error) {
 	r := m.repo
 	path := r.api() + "/actions/workflows/" + url.PathEscape(workflow) + "/runs?"
