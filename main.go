@@ -389,9 +389,8 @@ func (r *repository) preview(ctx context.Context, out io.Writer, c *candidate) e
 			return fmt.Errorf("read asset names: %w", err)
 		}
 		fmt.Fprintf(&b, "Previous    %s (%s)\nCompare     %s/compare/%s...%s\n", tag, baseline, r.URL, url.PathEscape(tag), c.sha)
-		fmt.Fprintf(&b, "\nExpected downloads (estimated from %s)\n", tag)
-		if len(assets) == 0 {
-			b.WriteString("  No uploaded assets in that release.\n")
+		if len(assets) != 0 {
+			fmt.Fprintf(&b, "\nExpected downloads (estimated from %s)\n", tag)
 		}
 		slices.Sort(assets)
 		for _, name := range assets {

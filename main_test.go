@@ -269,9 +269,6 @@ Branch      %s
 Previous    %s (previous release on this branch)
 Compare     %s/compare/%s...%s
 
-Expected downloads (estimated from %s)
-  No uploaded assets in that release.
-
 GitHub release body
 
 %s
@@ -284,7 +281,7 @@ Queued documentation updates
 
 Start command
   release start %s --commit %s --branch 'fix/owner'\''s-timeout'
-`, repoURL, branchVersion, historySHA, branchName, base, repoURL, base, historySHA, base, body, repoURL, base, branchVersion, branchVersion, historySHA)
+`, repoURL, branchVersion, historySHA, branchName, base, repoURL, base, historySHA, body, repoURL, base, branchVersion, branchVersion, historySHA)
 			if err != nil || got != want {
 				t.Fatalf("preview returned %q, %v; want %q", got, err, want)
 			}
