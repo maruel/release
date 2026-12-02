@@ -23,7 +23,8 @@ import (
 
 const usage = "usage: release check\n       release preview vX.Y.Z [--branch BRANCH] [--commit FULL_SHA]\n       release start vX.Y.Z [--branch BRANCH] [--commit FULL_SHA]\n       release prepare vX.Y.Z [--branch BRANCH] --commit FULL_SHA --require-ci WORKFLOW\n       release publish-module vX.Y.Z [--branch BRANCH] --commit FULL_SHA --require-ci WORKFLOW\n       release publish-assets vX.Y.Z [--branch BRANCH] --commit FULL_SHA --release-commit RELEASE_SHA --require-ci WORKFLOW --assets DIR\n       release check-ci vX.Y.Z [--branch BRANCH] --commit FULL_SHA --require-ci WORKFLOW"
 
-var fullSHA = regexp.MustCompile("^[0-9a-fA-F]{40}$")
+// fullSHA matches a full SHA-1 or SHA-256 object name.
+var fullSHA = regexp.MustCompile("^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$")
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -70,7 +71,7 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	})
 	flags.Func("commit", "reviewed branch tip", func(s string) error {
 		if !fullSHA.MatchString(s) {
-			return errors.New("expected a full 40-digit hexadecimal SHA")
+			return errors.New("expected a full 40- or 64-digit hexadecimal SHA")
 		}
 		commit = strings.ToLower(s)
 		return nil
@@ -94,7 +95,7 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 		return fmt.Errorf("publish-assets requires --release-commit from prepare and --assets: %s", usage)
 	}
 	if needsCI && commit == "" {
-		return fmt.Errorf("%s requires --commit with a full 40-digit hexadecimal SHA", action)
+		return fmt.Errorf("%s requires --commit with a full 40- or 64-digit hexadecimal SHA", action)
 	}
 	if needsCI && workflow == "" {
 		return fmt.Errorf("%s requires --require-ci with a workflow filename", action)
