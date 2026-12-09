@@ -10,6 +10,7 @@ import (
 	"testing"
 )
 
+//nolint:paralleltest // Subtests change the process working directory and Git environment variables.
 func TestGitRepository(t *testing.T) {
 	for _, format := range []string{"sha1", "sha256"} {
 		t.Run(format, func(t *testing.T) {

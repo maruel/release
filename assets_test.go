@@ -11,10 +11,14 @@ import (
 )
 
 func TestLoadAssets(t *testing.T) {
+	t.Parallel()
+
 	const name = "product.tar.gz"
 	const payload = "the archive"
 	line := fmt.Sprintf("%x  %s\n", sha256.Sum256([]byte(payload)), name)
 	t.Run("valid", func(t *testing.T) {
+		t.Parallel()
+
 		for _, manifest := range []string{line, strings.Replace(line, "  ", " *", 1)} {
 			dir := t.TempDir()
 			for file, data := range map[string]string{name: payload, checksumFile: manifest} {
@@ -35,6 +39,8 @@ func TestLoadAssets(t *testing.T) {
 		}
 	})
 	t.Run("error", func(t *testing.T) {
+		t.Parallel()
+
 		for _, tc := range []struct{ name, manifest, extra string }{
 			{"missing list", "", ""},
 			{"malformed checksum", "00  " + name, ""},
@@ -52,6 +58,8 @@ func TestLoadAssets(t *testing.T) {
 			{"symlink", line, "link"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+
 				dir := t.TempDir()
 				if err := os.WriteFile(filepath.Join(dir, name), []byte(payload), 0o600); err != nil {
 					t.Fatal(err)

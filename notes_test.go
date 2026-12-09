@@ -6,12 +6,18 @@ import (
 )
 
 func TestParseNotes(t *testing.T) {
+	t.Parallel()
+
 	const title = "# Pending release notes\n"
 	const example = "## Using the CLI\n\n~~~md\n## Documentation updates\n~~~\n\n> ## Documentation updates\n\n- A list\n\n  ## Documentation updates"
 	const queue = "Change the guide.\n\n### Screenshots\n\nRetake the setup screen."
 	const crlf = "\ufeff# Pending Go Mode release notes\r\n"
 	t.Run("valid", func(t *testing.T) {
+		t.Parallel()
+
 		t.Run("punctuated plain section title", func(t *testing.T) {
+			t.Parallel()
+
 			const body = "## Breaking changes!\n\n- An API has moved."
 			got, err := parseNotes([]byte("# Pending release notes\n\n" + body))
 			if err != nil || string(got.body) != body {
@@ -27,6 +33,8 @@ func TestParseNotes(t *testing.T) {
 			{"public introduction and sections", title + "\nHighlights.\n\n## Fixes\n\n- Made it work.\n", "Highlights.\n\n## Fixes\n\n- Made it work.", "", title},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+
 				got, err := parseNotes([]byte(tc.input))
 				if err != nil {
 					t.Fatal(err)
@@ -38,6 +46,8 @@ func TestParseNotes(t *testing.T) {
 		}
 	})
 	t.Run("error", func(t *testing.T) {
+		t.Parallel()
+
 		for _, tc := range []struct{ name, input, want string }{
 			{"invalid UTF-8", title + "\n- \xff", "UTF-8"},
 			{"binary", title + "- \x00", "UTF-8"},
@@ -65,6 +75,8 @@ func TestParseNotes(t *testing.T) {
 			{"formatted section", title + "Public.\n\n## **Documentation updates**\n- Private.", "plain text"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+
 				_, err := parseNotes([]byte(tc.input))
 				if err == nil || !strings.Contains(err.Error(), tc.want) {
 					t.Fatalf("error = %v, want %q", err, tc.want)

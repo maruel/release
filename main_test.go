@@ -163,6 +163,7 @@ func runWithGH(t *testing.T, args []string, steps ...ghStep) (string, error) {
 	return out.String(), err
 }
 
+//nolint:paralleltest // Subtests share the process working directory, PATH and the fake gh environment.
 func TestRun(t *testing.T) {
 	t.Run("check working copy offline", func(t *testing.T) {
 		t.Setenv("PATH", t.TempDir())
