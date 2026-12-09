@@ -3,7 +3,7 @@ package main
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"flag"
 	"fmt"
@@ -213,7 +213,7 @@ type candidate struct {
 }
 
 type repository struct {
-	repositoryID
+	repositoryID `json:"-"` // Derived from the origin URL, not from gh.
 
 	URL              string       `json:"url"`
 	DefaultBranchRef branch       `json:"defaultBranchRef"`

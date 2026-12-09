@@ -2,7 +2,7 @@ package main
 
 import (
 	"bytes"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -43,7 +43,7 @@ type ghStep struct {
 	Args   []string `json:"args"`
 	JSON   string   `json:"json,omitempty"`
 	Output string   `json:"output,omitempty"`
-	Fail   bool     `json:"fail,omitempty"`
+	Fail   bool     `json:"fail,omitzero"`
 }
 
 func runGHStep(args []string) int {
@@ -141,9 +141,6 @@ func notesStep(sha, content string) ghStep {
 }
 
 func runWithGH(t *testing.T, args []string, steps ...ghStep) (string, error) {
-	if steps == nil {
-		steps = []ghStep{}
-	}
 	dir := t.TempDir()
 	t.Setenv("RELEASE_TEST_DIR", dir)
 	path := filepath.Join(dir, "steps.json")
