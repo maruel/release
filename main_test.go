@@ -132,6 +132,10 @@ func releasesStep(tags ...string) ghStep {
 	return ghStep{Args: []string{"--paginate", api + "/releases?per_page=100", ".[] | select(.draft == false) | .tag_name"}, Output: strings.Join(tags, "\n")}
 }
 
+func tagsStep(tags ...string) ghStep {
+	return ghStep{Args: []string{"--paginate", api + "/tags?per_page=100", ".[].name"}, Output: strings.Join(tags, "\n")}
+}
+
 func compareStep(tag, sha, status string) ghStep {
 	return ghStep{Args: []string{api + "/compare/" + tag + "..." + sha + "?per_page=1", "--jq", ".status"}, Output: status}
 }
@@ -444,6 +448,34 @@ Start command
 				t.Fatalf("got %q, %v", got, err)
 			}
 		})
+		const breakingNotes = "# Pending release notes\n\n- Public note.\n\n## Breaking changes\n- Drop the legacy config.\n\n## Documentation updates\n- Private guide edits."
+		for _, tc := range []struct {
+			name    string
+			notes   string
+			latest  string
+			tags    []string
+			version string
+		}{
+			{"propose the next patch", notes, "v1.0.0", []string{"v1.0.0", "v0.9.0", "v1.1.0-rc.1", "nightly"}, "v1.0.1"},
+			{"propose the next minor on a v0 baseline", breakingNotes, "v0.1.6", []string{"v0.1.6", "v0.1.5"}, "v0.2.0"},
+			{"propose the next major above v0", breakingNotes, "v1.2.3", []string{"v1.2.3", "v1.2.2"}, "v2.0.0"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				steps := []ghStep{repoStep(`{"tagName":"` + tc.latest + `"}`), tipStep(historySHA), notesStep(historySHA, tc.notes),
+					tagsStep(tc.tags...), versionStep(tc.version, "{}"), releasesStep(tc.latest), compareStep(tc.latest, historySHA, "ahead"),
+					{Args: []string{"release", "view", "--", tc.latest}, Output: "[]"}}
+				got, err := runWithGH(t, []string{"preview"}, steps...)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if head := "Release     " + repoURL + " " + tc.version + "\nCommit      " + historySHA + "\n"; !strings.HasPrefix(got, head) {
+					t.Fatalf("got %q, want header %q", got, head)
+				}
+				if want := "\nStart command\n  release start " + tc.version + " --commit " + historySHA + "\n"; !strings.HasSuffix(got, want) {
+					t.Fatalf("got %q, want start command %q", got, want)
+				}
+			})
+		}
 		for _, tc := range []struct {
 			name  string
 			args  []string
@@ -495,6 +527,8 @@ Start command
 			{"unresolvable default branch", []string{"start", version}, []ghStep{repo, {Args: tipStep("").Args, Fail: true}}, "resolve published commit trunk"},
 			{"missing publish commit", []string{"publish-module", version}, nil, "requires --commit"},
 			{"empty version", []string{"preview", ""}, nil, "expected a full semantic version"},
+			{"propose next without a stable tag", []string{"preview"}, []ghStep{repo, tipStep(historySHA), notesStep(historySHA, notes), tagsStep("nightly", "v1.0.0-rc.1")}, "no published stable semver tag"},
+			{"propose an already used version", []string{"preview"}, []ghStep{repoStep(`{"tagName":"v1.0.0"}`), tipStep(historySHA), notesStep(historySHA, notes), tagsStep("v1.0.0"), versionStep("v1.0.1", `{"kind":"Tag","oid":"`+defaultSHA+`"}`)}, "already has a tag or release"},
 			{"build metadata", []string{"preview", "v1.0.0+local"}, nil, "expected a full semantic version"},
 			{"tag without a release", []string{"preview", version}, []ghStep{repo, tipStep(historySHA), versionStep(version, `{"kind":"Tag","oid":"`+defaultSHA+`"}`)}, "already has a tag or release"},
 			{"draft without a tag", start, []ghStep{repo, tipStep(historySHA), versionStep(version, `{"id":42}`)}, "already has a tag or release"},

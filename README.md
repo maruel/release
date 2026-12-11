@@ -1,6 +1,7 @@
 # release
 
-Preview and start a GitHub release from the product checkout. Choose the version yourself.
+Preview and start a GitHub release from the product checkout. The preview
+proposes the next version; pass `vX.Y.Z` to choose it yourself.
 The preview reads the remote repository and leaves the checkout and GitHub unchanged.
 
 ## Run a preview
@@ -15,12 +16,19 @@ From a local checkout of this tool, use `go install .` to try that checkout's ve
 Run the installed command in the product repository with Git and an authenticated GitHub CLI available.
 
 ```sh
+release preview
 release preview v1.2.0
 release preview v1.2.0-rc.1 --commit <reviewed-default-branch-sha>
 ```
 
 Use a canonical Go version tag with a full major, minor and patch. Prerelease
 suffixes such as `-rc.1` are supported.
+
+Without a version, the preview proposes the next release after the highest
+published stable tag: the next patch, or the next minor on a `v0` baseline and
+the next major above it when the pending notes carry a `## Breaking changes`
+section. Prerelease and non-semver tags do not move the baseline. The start
+command printed by the preview pins the proposed version.
 
 The tool uses the GitHub repository addressed by the checkout's `origin`.
 By default it selects the remote default branch. Use `--branch <name>` to
@@ -49,7 +57,9 @@ Go version (including prereleases) in the reviewed commit’s history to the new
 
 Products that publish live guides can end with `## Documentation updates`
 and the queued edits. Use that exact heading so the tool can exclude the
-queue from the GitHub release body. A file containing only its title is the
+queue from the GitHub release body. A `## Breaking changes` section keeps its
+place in the public body and moves a proposed version to the next minor or
+major. A file containing only its title is the
 empty template. Releasing requires at least one public note.
 
 Run `release check` from the product root to validate the working copy offline.

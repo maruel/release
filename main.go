@@ -14,6 +14,7 @@ import (
 	"os/signal"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 
@@ -21,7 +22,7 @@ import (
 	"golang.org/x/mod/semver"
 )
 
-const usage = "usage: release check\n       release preview vX.Y.Z [--branch BRANCH] [--commit FULL_SHA]\n       release start vX.Y.Z [--branch BRANCH] [--commit FULL_SHA]\n       release prepare vX.Y.Z [--branch BRANCH] --commit FULL_SHA --require-ci WORKFLOW\n       release publish-module vX.Y.Z [--branch BRANCH] --commit FULL_SHA --require-ci WORKFLOW\n       release publish-assets vX.Y.Z [--branch BRANCH] --commit FULL_SHA --release-commit RELEASE_SHA --require-ci WORKFLOW --assets DIR\n       release check-ci vX.Y.Z [--branch BRANCH] --commit FULL_SHA --require-ci WORKFLOW"
+const usage = "usage: release check\n       release preview [vX.Y.Z] [--branch BRANCH] [--commit FULL_SHA]\n       release start vX.Y.Z [--branch BRANCH] [--commit FULL_SHA]\n       release prepare vX.Y.Z [--branch BRANCH] --commit FULL_SHA --require-ci WORKFLOW\n       release publish-module vX.Y.Z [--branch BRANCH] --commit FULL_SHA --require-ci WORKFLOW\n       release publish-assets vX.Y.Z [--branch BRANCH] --commit FULL_SHA --release-commit RELEASE_SHA --require-ci WORKFLOW --assets DIR\n       release check-ci vX.Y.Z [--branch BRANCH] --commit FULL_SHA --require-ci WORKFLOW"
 
 // fullSHA matches a full SHA-1 or SHA-256 object name.
 var fullSHA = regexp.MustCompile("^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$")
@@ -51,12 +52,21 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 		}
 		return checkNotes()
 	}
-	if len(args) < 2 || !slices.Contains(commands, action) {
+	if len(args) < 1 || !slices.Contains(commands, action) {
 		return errors.New(usage)
 	}
-	version := args[1]
-	if version == "" || semver.Canonical(version) != version {
-		return fmt.Errorf("expected a full semantic version such as v1.2.3 or v1.2.3-rc.1, got %q", version)
+	// Only the preview may omit the version; the start command pins what the
+	// preview proposed.
+	omitted := action == "preview" && (len(args) == 1 || (len(args) >= 2 && strings.HasPrefix(args[1], "-")))
+	if !omitted && len(args) < 2 {
+		return errors.New(usage)
+	}
+	version, rest := "", args[1:]
+	if !omitted {
+		version, rest = args[1], args[2:]
+		if version == "" || semver.Canonical(version) != version {
+			return fmt.Errorf("expected a full semantic version such as v1.2.3 or v1.2.3-rc.1, got %q", version)
+		}
 	}
 	flags := flag.NewFlagSet(action, flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
@@ -85,7 +95,7 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 		flags.StringVar(&built, "release-commit", "", "SHA used to build the archives")
 		flags.StringVar(&dir, "assets", "", "staged downloads directory")
 	}
-	if err := flags.Parse(args[2:]); err != nil {
+	if err := flags.Parse(rest); err != nil {
 		return err
 	}
 	if flags.NArg() != 0 {
@@ -135,18 +145,23 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 		}
 		commit = tip
 	}
-	if action == "preview" || action == "start" {
-		found, err := repo.lookupVersion(ctx, version)
-		if err != nil {
+	if (action == "preview" || action == "start") && version != "" {
+		if err := repo.checkVersionFree(ctx, version); err != nil {
 			return err
-		}
-		if found.ID != 0 || found.Kind != "" {
-			return fmt.Errorf("%s already has a tag or release on %s; choose an unused version", version, repo.URL)
 		}
 	}
 	c, err := repo.candidate(ctx, version, commit)
 	if err != nil {
 		return err
+	}
+	if version == "" {
+		if version, err = repo.nextVersion(ctx, c.breaking); err != nil {
+			return err
+		}
+		c.version = version
+		if err := repo.checkVersionFree(ctx, version); err != nil {
+			return err
+		}
 	}
 	if action == "preview" || publishing || repo.LatestRelease != nil || repo.releaseBranch != repo.DefaultBranchRef.Name {
 		if err := repo.checkReleaseHistory(ctx, c); err != nil {
@@ -263,6 +278,56 @@ func (r *repository) lookupVersion(ctx context.Context, version string) (*releas
 		return nil, err
 	}
 	return &found, nil
+}
+
+func (r *repository) checkVersionFree(ctx context.Context, version string) error {
+	found, err := r.lookupVersion(ctx, version)
+	if err != nil {
+		return err
+	}
+	if found.ID != 0 || found.Kind != "" {
+		return fmt.Errorf("%s already has a tag or release on %s; choose an unused version", version, r.URL)
+	}
+	return nil
+}
+
+// nextVersion proposes the next release after the highest published stable
+// tag: a breaking release moves to the next minor on a v0 baseline and to the
+// next major above it; any other release takes the next patch. Prerelease and
+// non-semver tags do not move the baseline.
+func (r *repository) nextVersion(ctx context.Context, breaking bool) (string, error) {
+	data, err := output(ctx, "gh", "api", "--hostname", r.host, "--paginate",
+		r.api()+"/tags?per_page=100", "--jq", ".[].name")
+	if err != nil {
+		return "", fmt.Errorf("list git tags: %w", err)
+	}
+	highest := ""
+	for tag := range strings.FieldsSeq(string(data)) {
+		if semver.Canonical(tag) == tag && semver.Prerelease(tag) == "" && semver.Compare(tag, highest) > 0 {
+			highest = tag
+		}
+	}
+	if highest == "" {
+		return "", fmt.Errorf("no published stable semver tag on %s; pass the version explicitly", r.URL)
+	}
+	var nums [3]int
+	parts := strings.Split(strings.TrimPrefix(highest, "v"), ".")
+	for i := range nums {
+		if nums[i], err = strconv.Atoi(parts[i]); err != nil {
+			return "", fmt.Errorf("unexpected tag %q: %w", highest, err)
+		}
+	}
+	switch {
+	case breaking && nums[0] == 0:
+		nums[1]++
+		nums[2] = 0
+	case breaking:
+		nums[0]++
+		nums[1], nums[2] = 0, 0
+	default:
+		nums[2]++
+	}
+	return fmt.Sprintf("v%d.%d.%d", nums[0], nums[1], nums[2]), nil
 }
 
 func (r *repository) candidate(ctx context.Context, version, sha string) (*candidate, error) {

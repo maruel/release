@@ -20,6 +20,7 @@ type releaseNotes struct {
 	body     []byte
 	docs     []byte
 	template []byte
+	breaking bool
 }
 
 const notesFile = "RELEASE_NOTES.md"
@@ -44,6 +45,11 @@ func checkNotes() error {
 // These spellings are easy to mistake for the private queue. Other public
 // section names remain the author's choice.
 var docsHeading = regexp.MustCompile(`(?i)^(documentation|docs?)[[:space:]_-]*updates?[:.]?$`)
+
+// A Breaking changes section declares the release breaking, which moves the
+// version proposed by the preview to the next minor on a v0 baseline and to
+// the next major above it.
+var breakingHeading = regexp.MustCompile(`(?i)^breaking[[:space:]_-]*changes?[:.]?$`)
 
 // parseNotes keeps the original Markdown for the release body and the guide
 // queue. Only headings directly inside the document can delimit a section.
@@ -75,6 +81,7 @@ func parseNotes(src []byte) (releaseNotes, error) {
 	section := ""
 	sectionPos := 0
 	content := false
+	breaking := false
 	for n := doc.FirstChild(); n != nil; n = n.NextSibling() {
 		h, ok := n.(*ast.Heading)
 		if !ok {
@@ -133,6 +140,9 @@ func parseNotes(src []byte) (releaseNotes, error) {
 			bodyEnd = first
 			_, guide, _ = bytes.Cut(markdown[first:], []byte("\n"))
 		}
+		if breakingHeading.MatchString(name) {
+			breaking = true
+		}
 		sections = append(sections, key)
 		section, sectionPos, content = name, h.Pos(), false
 	}
@@ -150,6 +160,7 @@ func parseNotes(src []byte) (releaseNotes, error) {
 		body:     bytes.Trim(markdown[:bodyEnd], "\r\n"),
 		docs:     bytes.Trim(guide, "\r\n"),
 		template: template,
+		breaking: breaking,
 	}, nil
 }
 

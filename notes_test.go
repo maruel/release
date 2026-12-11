@@ -20,8 +20,16 @@ func TestParseNotes(t *testing.T) {
 
 			const body = "## Breaking changes!\n\n- An API has moved."
 			got, err := parseNotes([]byte("# Pending release notes\n\n" + body))
-			if err != nil || string(got.body) != body {
-				t.Fatalf("body %q, error %v", got.body, err)
+			if err != nil || string(got.body) != body || got.breaking {
+				t.Fatalf("body %q, breaking %v, error %v", got.body, got.breaking, err)
+			}
+		})
+		t.Run("breaking changes section", func(t *testing.T) {
+			t.Parallel()
+
+			got, err := parseNotes([]byte("# Pending release notes\n\n## Breaking changes\n\n- An API has moved.\n\n## Documentation updates\n- Guide.\n"))
+			if err != nil || !got.breaking {
+				t.Fatalf("breaking %v, error %v", got.breaking, err)
 			}
 		})
 		for _, tc := range []struct{ name, input, body, docs, template string }{
