@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"net/url"
-	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -23,8 +22,9 @@ var errNoCIRun = errors.New("no push CI run")
 type publisher struct {
 	*candidate
 
-	repo   *repository
-	assets *assetBundle
+	repo     *repository
+	assets   *assetBundle
+	progress io.Writer // Receives the CI runs being waited for.
 }
 
 func (m *publisher) publish(ctx context.Context, out io.Writer, workflow string) error {
@@ -159,7 +159,7 @@ func (m *publisher) requireCI(ctx context.Context, workflow string) error {
 					seen = true
 				}
 				if run.URL != last.URL {
-					fmt.Fprintln(os.Stderr, "Waiting for", workflow, run.URL)
+					_, _ = fmt.Fprintln(m.progress, "Waiting for", workflow, run.URL)
 				}
 				last = *run
 			default:

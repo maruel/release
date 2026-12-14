@@ -217,7 +217,7 @@ func serveGitHub(t *testing.T, steps ...apiStep) *fakeGitHub {
 func runWithAPI(t *testing.T, args []string, steps ...apiStep) (string, error) {
 	f := serveGitHub(t, steps...)
 	var out bytes.Buffer
-	err := run(t.Context(), args, &out)
+	err := run(t.Context(), args, &out, io.Discard)
 	if len(f.steps) != 0 {
 		t.Fatalf("unconsumed requests %+v; command returned %v", f.steps, err)
 	}
@@ -228,7 +228,7 @@ func runWithAPI(t *testing.T, args []string, steps ...apiStep) (string, error) {
 func TestRun(t *testing.T) {
 	t.Run("check working copy offline", func(t *testing.T) {
 		t.Setenv("PATH", t.TempDir())
-		check := func() error { return run(t.Context(), []string{"check"}, io.Discard) }
+		check := func() error { return run(t.Context(), []string{"check"}, io.Discard, io.Discard) }
 		const title = "# Pending release notes\r\n"
 		t.Run("valid", func(t *testing.T) {
 			t.Chdir(t.TempDir())
@@ -591,6 +591,15 @@ Start command
 			})
 		}
 	})
+}
+
+func TestGit(t *testing.T) {
+	t.Parallel()
+
+	const want = "fatal: 'fix..bug' is not a valid branch name"
+	if _, err := git(t.Context(), nil, "check-ref-format", "--branch", "fix..bug"); err == nil || !strings.HasSuffix(err.Error(), ": "+want) {
+		t.Fatalf("got %v, want an error ending with %q", err, want)
+	}
 }
 
 func TestParseOrigin(t *testing.T) {

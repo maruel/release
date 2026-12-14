@@ -2,6 +2,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json/v2"
 	"errors"
@@ -31,13 +32,14 @@ var fullSHA = regexp.MustCompile("^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$")
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if err := run(ctx, os.Args[1:], os.Stdout); err != nil {
+	if err := run(ctx, os.Args[1:], os.Stdout, os.Stderr); err != nil {
 		fmt.Fprintln(os.Stderr, "release:", err)
 		os.Exit(1)
 	}
 }
 
-func run(ctx context.Context, args []string, out io.Writer) error {
+// run executes a command. It writes results to out and progress to progress.
+func run(ctx context.Context, args []string, out, progress io.Writer) error {
 	if len(args) == 0 {
 		return errors.New(usage)
 	}
@@ -188,7 +190,7 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	case "start":
 		return repo.start(ctx, out, c)
 	case "publish-module", "publish-assets", "check-ci", "prepare":
-		p := publisher{repo: repo, candidate: c}
+		p := publisher{repo: repo, candidate: c, progress: progress}
 		if !publishing {
 			if err := p.requireCI(ctx, workflow); err != nil || action == "check-ci" {
 				return err
@@ -565,14 +567,17 @@ func readBounded(r io.Reader) ([]byte, error) {
 	return data, err
 }
 
-// git runs git in the checkout. stdin may be nil.
+// git runs git in the checkout. stdin may be nil. A failure's error includes
+// git's diagnostics; they are discarded on success, so a push or fetch prints
+// nothing.
 func git(ctx context.Context, stdin io.Reader, args ...string) ([]byte, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "git", args...) // #nosec G204 G702 -- Callers pass values as separate arguments.
 	cmd.Env = gitEnvironment()
 	cmd.Stdin = stdin
-	cmd.Stderr = os.Stderr
+	var stderr cappedBuffer
+	cmd.Stderr = &stderr
 	r, err := cmd.StdoutPipe()
 	if err != nil {
 		return nil, err
@@ -586,10 +591,28 @@ func git(ctx context.Context, stdin io.Reader, args ...string) ([]byte, error) {
 		cancel()
 	}
 	if err = errors.Join(err, cmd.Wait()); err != nil {
+		if msg := strings.TrimSpace(stderr.String()); msg != "" {
+			return nil, fmt.Errorf("git: %w: %s", err, msg)
+		}
 		return nil, fmt.Errorf("git: %w", err)
 	}
 	return data, nil
 }
+
+// cappedBuffer keeps the first maxStderr bytes written to it.
+type cappedBuffer struct {
+	bytes.Buffer
+}
+
+func (b *cappedBuffer) Write(p []byte) (int, error) {
+	if n := maxStderr - b.Len(); n > 0 {
+		_, _ = b.Buffer.Write(p[:min(len(p), n)])
+	}
+	return len(p), nil
+}
+
+// maxStderr bounds the git diagnostics kept for an error.
+const maxStderr = 64 << 10
 
 // remoteSchemes lists the Git network transports. file:// and other local or
 // helper transports have no GitHub host.
