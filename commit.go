@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -17,14 +18,20 @@ type gitRepository string
 // the index or worktree. The same parent and version must yield the same object on
 // the build and publish runners, even when they run days apart.
 func (r gitRepository) releaseCommit(ctx context.Context, c *candidate) (string, error) {
-	kind, err := git(ctx, strings.NewReader(c.sha+"\n"), "cat-file", "--batch-check=%(objecttype)")
+	// One read yields the parent's committer date and proves it is a local
+	// commit; a missing object is fetched first.
+	raw, err := git(ctx, nil, "cat-file", "commit", c.sha)
 	if err != nil {
-		return "", err
-	}
-	if string(kind) != "commit\n" {
 		if err := r.fetch(ctx, c.sha); err != nil {
 			return "", fmt.Errorf("fetch selected commit %s: %w", c.sha, err)
 		}
+		if raw, err = git(ctx, nil, "cat-file", "commit", c.sha); err != nil {
+			return "", err
+		}
+	}
+	date, err := committerTime(raw)
+	if err != nil {
+		return "", fmt.Errorf("commit %s: %w", c.sha, err)
 	}
 	entries, err := git(ctx, nil, "ls-tree", "-z", c.sha)
 	if err != nil {
@@ -62,13 +69,9 @@ func (r gitRepository) releaseCommit(ctx context.Context, c *candidate) (string,
 	if err != nil {
 		return "", err
 	}
-	date, err := git(ctx, nil, "show", "--no-patch", "--no-show-signature", "--format=%ct", c.sha)
-	if err != nil {
-		return "", err
-	}
 	// Write the canonical commit object directly so git-config identity,
 	// timezone, signing and encoding settings cannot change the release SHA.
-	identity := "github-actions[bot] <41898282+github-actions[bot]@users.noreply.github.com> " + strings.TrimSpace(string(date)) + " +0000"
+	identity := "github-actions[bot] <41898282+github-actions[bot]@users.noreply.github.com> " + date + " +0000"
 	msg := fmt.Sprintf("tree %s\nparent %s\nauthor %s\ncommitter %s\n\nRelease %s\n", bytes.TrimSpace(root), c.sha, identity, identity, c.version)
 	sha, err := git(ctx, strings.NewReader(msg), "hash-object", "-t", "commit", "-w", "--stdin")
 	return strings.TrimSpace(string(sha)), err
@@ -114,6 +117,24 @@ func (r gitRepository) advanceRelease(ctx context.Context, c *candidate, branchN
 		}
 	}
 	return fmt.Errorf("branch %s moved from %s; preview its new tip before starting another release: %w", branchName, c.sha, pushErr)
+}
+
+// committerTime returns the Unix time of the committer line in a raw commit
+// object's header.
+func committerTime(raw []byte) (string, error) {
+	header, _, _ := bytes.Cut(raw, []byte("\n\n"))
+	for line := range bytes.SplitSeq(header, []byte{'\n'}) {
+		if rest, ok := bytes.CutPrefix(line, []byte("committer ")); ok {
+			// The identity ends with "> <seconds> <zone>".
+			if f := bytes.Fields(rest[bytes.LastIndexByte(rest, '>')+1:]); len(f) == 2 {
+				if _, err := strconv.ParseInt(string(f[0]), 10, 64); err == nil {
+					return string(f[0]), nil
+				}
+			}
+			return "", fmt.Errorf("invalid committer line %q", line)
+		}
+	}
+	return "", errors.New("missing committer line")
 }
 
 func (r gitRepository) fetch(ctx context.Context, sha string) error {

@@ -20,6 +20,7 @@ func newPublicationFixture(t *testing.T) *publicationFixture {
 	t.Chdir(t.TempDir())
 	remote := t.TempDir()
 	commitGit(t, ".", "init", "-q", "--bare", "-b", "trunk", remote)
+	disableMaintenance(t, remote)
 	commitGit(t, ".", "init", "-q", "-b", "trunk")
 	// Git expands insteadOf in the origin URL; the scp-like form keeps it GitHub's.
 	commitGit(t, ".", "remote", "add", "origin", "git@github.com:example/product.git")

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"net/url"
 	"os"
 	"os/exec"
@@ -17,6 +18,7 @@ func TestGitRepository(t *testing.T) {
 			dir := t.TempDir()
 			bare := filepath.Join(dir, "remote.git")
 			commitGit(t, dir, "init", "-q", "--object-format="+format, "-b", "trunk", "--bare", bare)
+			disableMaintenance(t, bare)
 			src := filepath.Join(dir, "src")
 			commitGit(t, dir, "init", "-q", "--object-format="+format, "-b", "trunk", src)
 			commitGit(t, src, "config", "user.name", "Product")
@@ -30,7 +32,8 @@ func TestGitRepository(t *testing.T) {
 				t.Fatal(err)
 			}
 			commitGit(t, src, "add", ".")
-			commitGit(t, src, "commit", "-qm", "Product change")
+			// An older author date tells it apart from the committer date.
+			commitGit(t, src, "commit", "-qm", "Product change", "--date=2000-01-01T00:00:00Z")
 			parent := commitGit(t, src, "rev-parse", "HEAD")
 			commitGit(t, src, "push", "-q", bare, "HEAD:refs/heads/trunk")
 			// Use a file URL so the shallow clone exercises Git's transport.
@@ -61,6 +64,10 @@ func TestGitRepository(t *testing.T) {
 			}
 			if got := commitGit(t, src, "show", "-s", "--format=%P%n%s", sha); got != parent+"\nRelease "+c.version {
 				t.Fatalf("unexpected ancestry or message %q", got)
+			}
+			// The parent's committer date keeps the child reproducible.
+			if got, want := commitGit(t, src, "show", "-s", "--format=%at %ct", sha), commitGit(t, src, "show", "-s", "--format=%ct %ct", parent); got != want {
+				t.Fatalf("release dates %q, want the parent's committer date %q", got, want)
 			}
 			if got := commitGit(t, src, "write-tree"); got != index {
 				t.Fatalf("preparing changed the staged tree to %s", got)
@@ -155,13 +162,53 @@ func TestGitRepository(t *testing.T) {
 	}
 }
 
+// commitGit runs a fixture git command. Automatic maintenance is off: each run
+// costs a process, which is slow on macOS.
 func commitGit(t *testing.T, dir string, args ...string) string {
 	cmd := exec.CommandContext(t.Context(), "git", args...)
 	cmd.Dir = dir
-	cmd.Env = gitEnvironment()
+	cmd.Env = append(gitEnvironment(), "GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=maintenance.auto", "GIT_CONFIG_VALUE_0=false")
 	data, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("git %v: %s: %v", args, data, err)
 	}
 	return string(bytes.TrimSuffix(data, []byte{'\n'}))
+}
+
+// disableMaintenance turns off the automatic maintenance that receive-pack
+// starts in the bare repository gitDir after each push, including pushes by
+// the code under test, whose environment commitGit does not control.
+func disableMaintenance(t *testing.T, gitDir string) {
+	f, err := os.OpenFile(filepath.Join(gitDir, "config"), os.O_APPEND|os.O_WRONLY, 0) // #nosec G304 -- A fixture repository.
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = f.WriteString("[maintenance]\n\tauto = false\n")
+	if err := errors.Join(err, f.Close()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCommitterTime(t *testing.T) {
+	t.Parallel()
+
+	const head = "tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\nauthor A <a@example.com> 1 +0000\n"
+	t.Run("valid", func(t *testing.T) {
+		t.Parallel()
+
+		// A signature header follows the committer, and the message repeats the prefix.
+		raw := head + "committer C <c@example.com> 1700000000 -0700\ngpgsig -----BEGIN-----\n x\n\ncommitter X <x> 1 +0000\n"
+		if got, err := committerTime([]byte(raw)); err != nil || got != "1700000000" {
+			t.Fatalf("got %q, %v", got, err)
+		}
+	})
+	t.Run("error", func(t *testing.T) {
+		t.Parallel()
+
+		for _, raw := range []string{head + "\ncommitter C <c> 1 +0000\n", head + "committer C <c> soon +0000\n", head + "committer C <c> 1\n"} {
+			if got, err := committerTime([]byte(raw)); err == nil {
+				t.Fatalf("%q: got %q", raw, got)
+			}
+		}
+	})
 }
