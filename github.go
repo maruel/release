@@ -31,12 +31,13 @@ type githubClient struct {
 	token   string
 }
 
-// newGitHubClient reads the token for host from, in order, GH_TOKEN and
+// newGitHubClient reads the token for id's host from, in order, GH_TOKEN and
 // GITHUB_TOKEN (GH_ENTERPRISE_TOKEN and GITHUB_ENTERPRISE_TOKEN for GitHub
 // Enterprise Server, as gh does), `gh auth token` and `git credential fill`.
 // A gh login with --expiring makes `gh auth token` refresh and print a
 // short-lived token.
-func newGitHubClient(ctx context.Context, host string) (*githubClient, error) {
+func newGitHubClient(ctx context.Context, id *repositoryID) (*githubClient, error) {
+	host := id.host
 	vars := []string{"GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"}
 	c := &githubClient{api: &url.URL{Scheme: "https", Host: host, Path: "/api/v3/"}, graphql: "https://" + host + "/api/graphql", uploads: host}
 	if host == "github.com" || strings.HasSuffix(host, ".ghe.com") {
@@ -46,7 +47,10 @@ func newGitHubClient(ctx context.Context, host string) (*githubClient, error) {
 		c.uploads = "uploads." + host
 	}
 	if c.token = githubToken(ctx, host, vars); c.token == "" {
-		return nil, fmt.Errorf("no GitHub token for %s: set %s, run `gh auth login --hostname %s --expiring` or store an HTTPS Git credential", host, vars[0], host)
+		if _, err := exec.LookPath("gh"); err == nil {
+			return nil, fmt.Errorf("no GitHub token for %s: run `gh auth login --hostname %s --expiring`, set %s, or store an HTTPS Git credential", host, host, vars[0])
+		}
+		return nil, fmt.Errorf("no GitHub token for %s: set %s to a token created at %s or printed by `gh auth token --hostname %s` on a computer logged in with gh, or store an HTTPS Git credential", host, vars[0], id.tokenURL(), host)
 	}
 	return c, nil
 }

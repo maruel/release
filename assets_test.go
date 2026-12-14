@@ -291,7 +291,7 @@ func (b *blockingUploads) snapshot() []string {
 //nolint:paralleltest // The test sets GH_TOKEN and replaces http.DefaultTransport.
 func TestAssetBundle(t *testing.T) {
 	t.Setenv("GH_TOKEN", token)
-	gh, err := newGitHubClient(t.Context(), "github.com")
+	gh, err := newGitHubClient(t.Context(), &repositoryID{host: "github.com", owner: "example", name: "product"})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -20,6 +20,8 @@ Enterprise Server), `gh auth token`, then the HTTPS credential Git stores for
 the host. Preview needs push access so GitHub reports draft releases; start also
 needs Actions write access. For a short-lived token, log in once with
 `gh auth login --expiring`; `gh auth token` then refreshes it as needed.
+Without gh, the missing-token error links to GitHub's token form with those
+permissions filled in, or suggests `gh auth token` on another computer.
 
 ```sh
 release preview

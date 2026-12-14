@@ -121,7 +121,7 @@ func run(ctx context.Context, args []string, out, progress io.Writer) error {
 	if err != nil {
 		return err
 	}
-	gh, err := newGitHubClient(ctx, id.host)
+	gh, err := newGitHubClient(ctx, &id)
 	if err != nil {
 		return err
 	}
@@ -547,6 +547,17 @@ type repositoryID struct {
 	host  string
 	owner string
 	name  string
+}
+
+// tokenURL opens GitHub's form for a fine-grained token that can run preview
+// and start on the repository. GitHub reports draft releases only with push
+// access, and start dispatches a workflow.
+func (id *repositoryID) tokenURL() string {
+	name := "release " + id.owner + "/" + id.name
+	// GitHub caps token names at 40 characters; owner and repository names
+	// are ASCII.
+	q := url.Values{"name": {name[:min(len(name), 40)]}, "target_name": {id.owner}, "contents": {"write"}, "actions": {"write"}}
+	return "https://" + id.host + "/settings/personal-access-tokens/new?" + q.Encode()
 }
 
 func (id *repositoryID) api() string {

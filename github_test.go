@@ -75,7 +75,7 @@ func TestNewGitHubClient(t *testing.T) {
 			{"GH_ENTERPRISE_TOKEN", "ghe.example.com", "from-gh-enterprise", func() { t.Setenv("GH_ENTERPRISE_TOKEN", "from-gh-enterprise") }},
 		} {
 			tc.setup()
-			c, err := newGitHubClient(t.Context(), tc.host)
+			c, err := newGitHubClient(t.Context(), &repositoryID{host: tc.host, owner: "example", name: "product"})
 			if err != nil || c.token != tc.want {
 				t.Fatalf("%s: got %+v, %v; want token %q", tc.name, c, err, tc.want)
 			}
@@ -89,7 +89,7 @@ func TestNewGitHubClient(t *testing.T) {
 			{"octo.ghe.com", "https://api.octo.ghe.com/", "https://api.octo.ghe.com/graphql", "uploads.octo.ghe.com"},
 			{"ghe.example.com", "https://ghe.example.com/api/v3/", "https://ghe.example.com/api/graphql", "ghe.example.com"},
 		} {
-			c, err := newGitHubClient(t.Context(), tc.host)
+			c, err := newGitHubClient(t.Context(), &repositoryID{host: tc.host, owner: "example", name: "product"})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -115,16 +115,28 @@ func TestNewGitHubClient(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Setenv("GIT_CONFIG_GLOBAL", empty)
-		if _, err := newGitHubClient(t.Context(), "ghe.example.com"); err == nil || !strings.Contains(err.Error(), "set GH_ENTERPRISE_TOKEN") {
-			t.Fatalf("got %v", err)
-		}
+		// The token name keeps GitHub's 40-character limit.
+		id := &repositoryID{host: "ghe.example.com", owner: "example", name: "a-repository-with-a-long-name"}
+		t.Run("gh installed", func(t *testing.T) { //nolint:paralleltest // The parent test sets PATH and the Git environment.
+			const want = "no GitHub token for ghe.example.com: run `gh auth login --hostname ghe.example.com --expiring`, set GH_ENTERPRISE_TOKEN, or store an HTTPS Git credential"
+			if _, err := newGitHubClient(t.Context(), id); err == nil || err.Error() != want {
+				t.Fatalf("got %v\nwant %s", err, want)
+			}
+		})
+		t.Run("gh missing", func(t *testing.T) {
+			t.Setenv("PATH", t.TempDir())
+			const want = "no GitHub token for ghe.example.com: set GH_ENTERPRISE_TOKEN to a token created at https://ghe.example.com/settings/personal-access-tokens/new?actions=write&contents=write&name=release+example%2Fa-repository-with-a-long&target_name=example or printed by `gh auth token --hostname ghe.example.com` on a computer logged in with gh, or store an HTTPS Git credential"
+			if _, err := newGitHubClient(t.Context(), id); err == nil || err.Error() != want {
+				t.Fatalf("got %v\nwant %s", err, want)
+			}
+		})
 	})
 }
 
 //nolint:paralleltest // Subtests replace http.DefaultTransport.
 func TestGitHubClient(t *testing.T) {
 	t.Setenv("GH_TOKEN", token)
-	c, err := newGitHubClient(t.Context(), "github.com")
+	c, err := newGitHubClient(t.Context(), &repositoryID{host: "github.com", owner: "example", name: "product"})
 	if err != nil {
 		t.Fatal(err)
 	}
