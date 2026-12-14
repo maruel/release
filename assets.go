@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -10,10 +11,10 @@ import (
 	"io"
 	"maps"
 	"os"
-	"os/exec"
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 )
 
 const checksumFile = "checksums.txt"
@@ -96,14 +97,49 @@ func (a *assetBundle) missing(remote []githubAsset) ([]string, error) {
 	return slices.Sorted(maps.Keys(left)), nil
 }
 
-func (a *assetBundle) upload(ctx context.Context, repo, version string, names []string) error {
-	args := append([]string{"release", "upload", "--repo", repo, "--", version}, names...)
-	cmd := exec.CommandContext(ctx, "gh", args...) // #nosec G204 G702 -- gh receives validated asset basenames after --.
-	// gh interprets '#' as an asset label and expands globs. Pass only the
-	// validated basenames, even if the staging directory contains those bytes.
-	cmd.Dir = a.dir
-	cmd.Stderr = os.Stderr
-	return cmd.Run()
+// maxUploads bounds the concurrent asset uploads.
+const maxUploads = 8
+
+// upload sends the named staged files, already validated by loadAssets, to a
+// draft. Workers take the largest remaining file first, so the longest
+// transfers start earliest. A failure lets the other uploads finish; the caller
+// rereads the draft to learn which assets landed.
+func (a *assetBundle) upload(ctx context.Context, gh *githubClient, uploadURL string, names []string) error {
+	queue := make(chan string, len(names))
+	for _, name := range slices.SortedFunc(slices.Values(names), func(x, y string) int {
+		return cmp.Or(cmp.Compare(a.files[y].Size, a.files[x].Size), strings.Compare(x, y))
+	}) {
+		queue <- name
+	}
+	close(queue)
+	errs := make(chan error, len(names))
+	var wg sync.WaitGroup
+	for range min(maxUploads, len(names)) {
+		wg.Go(func() {
+			for name := range queue {
+				errs <- a.uploadFile(ctx, gh, uploadURL, name)
+			}
+		})
+	}
+	wg.Wait()
+	close(errs)
+	var all []error
+	for err := range errs {
+		all = append(all, err)
+	}
+	return errors.Join(all...)
+}
+
+func (a *assetBundle) uploadFile(ctx context.Context, gh *githubClient, uploadURL, name string) error {
+	f, err := os.OpenInRoot(a.dir, name)
+	if err != nil {
+		return err
+	}
+	err = gh.upload(ctx, uploadURL, name, f, a.files[name].Size)
+	if err := errors.Join(err, f.Close()); err != nil {
+		return fmt.Errorf("upload %s: %w", name, err)
+	}
+	return nil
 }
 
 func readChecksums(r io.Reader) (map[string]string, error) {

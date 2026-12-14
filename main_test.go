@@ -2,16 +2,16 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"reflect"
-	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -22,6 +22,7 @@ import (
 const (
 	api        = "repos/example/product"
 	repoURL    = "https://github.com/example/product"
+	token      = "test-token"
 	body       = "- Public note."
 	notes      = "# Pending release notes\n\n" + body + "\n\n## Documentation updates\n- Private guide edits."
 	defaultSHA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -29,142 +30,201 @@ const (
 	foreignSHA = "cccccccccccccccccccccccccccccccccccccccc"
 )
 
-// TestMain also serves as the gh executable for the CLI tests.
-func TestMain(m *testing.M) {
-	if os.Getenv("RELEASE_TEST_GH") == "1" {
-		os.Exit(runGHStep(os.Args[1:]))
+// apiStep is one expected GitHub API request and its response.
+type apiStep struct {
+	Method string            // Defaults to GET.
+	Path   string            // Relative to https://api.github.com/, or absolute.
+	Vars   map[string]string // GraphQL variables when Path is "graphql".
+	JSON   string            // Expected JSON request body.
+	Body   string            // Expected raw request body.
+	Output string
+	Link   string // Link response header.
+	// Location answers with a 307 redirect to this absolute URL.
+	Location string
+	// Status is an error status for a request GitHub accepted. Use 404 for a
+	// failed read and 500 for a failed write; send retries neither.
+	Status int
+	Delay  time.Duration // Time GitHub takes to respond, such as a slow upload.
+}
+
+// fakeGitHub serves the expected requests in order. A mismatch fails the test
+// and stops serving, so a lost-response test cannot swallow it.
+type fakeGitHub struct {
+	t     *testing.T
+	steps []apiStep
+}
+
+func (f *fakeGitHub) RoundTrip(req *http.Request) (*http.Response, error) {
+	var payload []byte
+	if req.Body != nil {
+		var err error
+		if payload, err = io.ReadAll(req.Body); err != nil {
+			return nil, err
+		}
 	}
-	os.Exit(m.Run())
+	if err := f.match(req, payload); err != nil {
+		f.t.Errorf("%s %s: %v", req.Method, req.URL, err)
+		f.steps = nil
+		return nil, err
+	}
+	step := f.steps[0]
+	f.steps = f.steps[1:]
+	time.Sleep(step.Delay) //nolint:idiomcheck // Only synctest tests set Delay, so the sleep is virtual.
+	resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(step.Output)), Request: req}
+	if step.Link != "" {
+		resp.Header.Set("Link", step.Link)
+	}
+	if step.Location != "" {
+		resp.StatusCode = http.StatusTemporaryRedirect
+		resp.Header.Set("Location", step.Location)
+	}
+	if step.Status != 0 {
+		resp.StatusCode = step.Status
+		resp.Body = io.NopCloser(strings.NewReader(`{"message":"response lost"}`))
+	}
+	return resp, nil
 }
 
-// Each fake gh process consumes exactly one expected API call. A mismatch is
-// recorded on disk so a lost-response test cannot accidentally swallow it.
-type ghStep struct {
-	Args   []string `json:"args"`
-	JSON   string   `json:"json,omitempty"`
-	Output string   `json:"output,omitempty"`
-	Fail   bool     `json:"fail,omitzero"`
-}
-
-func runGHStep(args []string) int {
-	root, err := os.OpenRoot(os.Getenv("RELEASE_TEST_DIR"))
+func (f *fakeGitHub) match(req *http.Request, payload []byte) error {
+	if len(f.steps) == 0 {
+		return errors.New("unexpected additional request")
+	}
+	step := &f.steps[0]
+	want, err := url.Parse("https://api.github.com/")
+	if err == nil {
+		want, err = want.Parse(step.Path)
+	}
 	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 1
+		return err
 	}
-	defer func() { _ = root.Close() }()
-	const path = "steps.json"
-	data, err := root.ReadFile(path)
-	var steps []ghStep
-	if err != nil || json.Unmarshal(data, &steps) != nil || len(steps) == 0 {
-		fmt.Fprintln(os.Stderr, "unexpected additional gh call:", args)
-		_ = root.WriteFile(path, []byte("unexpected gh call"), 0o600)
-		return 1
+	method := cmp.Or(step.Method, http.MethodGet)
+	if step.Vars != nil {
+		method = http.MethodPost
 	}
-	step := &steps[0]
-	for _, arg := range step.Args {
-		if !slices.Contains(args, arg) {
-			fmt.Fprintf(os.Stderr, "missing %q from %q\n", arg, args)
-			return 1
+	if req.Method != method || req.URL.Host != want.Host || req.URL.RequestURI() != want.RequestURI() {
+		return fmt.Errorf("want %s %s", method, want)
+	}
+	if got := req.Header.Get("Authorization"); got != "Bearer "+token {
+		return fmt.Errorf("authorization %q", got)
+	}
+	switch {
+	case step.Vars != nil:
+		var got graphqlRequest
+		if err := json.Unmarshal(payload, &got); err != nil || !reflect.DeepEqual(got.Variables, step.Vars) {
+			return fmt.Errorf("GraphQL variables %s, want %v", payload, step.Vars)
 		}
-	}
-	upload := len(args) > 1 && args[0] == "release" && args[1] == "upload"
-	if (slices.Contains(args, "--method") || upload) && !slices.Equal(step.Args, args) {
-		fmt.Fprintln(os.Stderr, "unexpected mutation:", args)
-		return 1
-	}
-	if upload {
-		for _, name := range args[slices.Index(args, "--")+2:] {
-			if _, err := os.Stat(name); err != nil { // #nosec G703 -- The exact upload argument list was matched against the test fixture above.
-				fmt.Fprintln(os.Stderr, err)
-				return 1
-			}
-		}
-	}
-	if step.JSON != "" {
-		payload, err := io.ReadAll(os.Stdin)
+	case step.JSON != "":
 		var got, want map[string]any
-		if err != nil || json.Unmarshal(payload, &got) != nil || json.Unmarshal([]byte(step.JSON), &want) != nil || !reflect.DeepEqual(got, want) {
-			fmt.Fprintf(os.Stderr, "gh request JSON %s, want %s\n", payload, step.JSON)
-			return 1
+		if json.Unmarshal(payload, &got) != nil || json.Unmarshal([]byte(step.JSON), &want) != nil || !reflect.DeepEqual(got, want) {
+			return fmt.Errorf("request JSON %s, want %s", payload, step.JSON)
 		}
+	case string(payload) != step.Body:
+		return fmt.Errorf("request body %q, want %q", payload, step.Body)
 	}
-	rest, err := json.Marshal(steps[1:])
-	if err != nil || root.WriteFile(path, rest, 0o600) != nil {
-		return 1
-	}
-	fmt.Print(step.Output)
-	if step.Fail {
-		return 1
-	}
-	return 0
+	return nil
 }
 
-func repoStep(latest string) ghStep {
-	return ghStep{Args: []string{"repo", "view", "--", repoURL}, Output: `{"url":"` + repoURL + `","defaultBranchRef":{"name":"trunk"},"latestRelease":` + latest + `}`}
+func graphqlData(repository string) string {
+	return `{"data":{"repository":` + repository + `}}`
+}
+
+func repoStep(latest string) apiStep {
+	return apiStep{Path: "graphql", Vars: map[string]string{"owner": "example", "name": "product"},
+		Output: graphqlData(`{"url":"` + repoURL + `","defaultBranchRef":{"name":"trunk"},"latestRelease":` + latest + `}`)}
 }
 
 // recentRunsStep answers the unfiltered run listing of workflow with runs, newest first.
-func recentRunsStep(workflow string, runs ...string) ghStep {
-	return ghStep{Args: []string{api + "/actions/workflows/" + workflow + "/runs?per_page=100"}, Output: "[" + strings.Join(runs, ",") + "]"}
+func recentRunsStep(workflow string, runs ...string) apiStep {
+	return apiStep{Path: api + "/actions/workflows/" + workflow + "/runs?per_page=100", Output: `{"workflow_runs":[` + strings.Join(runs, ",") + "]}"}
 }
 
 // pushRunsStep answers the filtered push run listing of workflow for sha on branch.
-func pushRunsStep(workflow, branch, sha string, runs ...string) ghStep {
+func pushRunsStep(workflow, branch, sha string, runs ...string) apiStep {
 	query := "event=push&branch=" + url.QueryEscape(branch) + "&head_sha=" + sha + "&per_page=100"
-	return ghStep{Args: []string{api + "/actions/workflows/" + workflow + "/runs?" + query}, Output: "[" + strings.Join(runs, ",") + "]"}
+	return apiStep{Path: api + "/actions/workflows/" + workflow + "/runs?" + query, Output: `{"workflow_runs":[` + strings.Join(runs, ",") + "]}"}
 }
 
-// workflowRun is one run as the projected listing reports it.
+// workflowRun is one run as the listing reports it.
 func workflowRun(event, branch, sha, status, conclusion string) string {
 	return fmt.Sprintf(`{"event":%q,"head_branch":%q,"head_sha":%q,"status":%q,"conclusion":%q,"html_url":"https://github.com/example/product/actions/runs/3"}`, event, branch, sha, status, conclusion)
 }
 
-func tipStep(sha string) ghStep {
-	return ghStep{Args: []string{api + "/commits/refs%2Fheads%2Ftrunk"}, Output: sha}
+func tipStep(sha string) apiStep {
+	return apiStep{Path: api + "/commits/refs%2Fheads%2Ftrunk", Output: `{"sha":"` + sha + `"}`}
 }
 
-func versionStep(version, response string) ghStep {
-	return ghStep{Args: []string{"graphql", "version=" + version, "ref=refs/tags/" + version}, Output: response}
-}
-
-func releasesStep(tags ...string) ghStep {
-	return ghStep{Args: []string{"--paginate", api + "/releases?per_page=100", ".[] | select(.draft == false) | .tag_name"}, Output: strings.Join(tags, "\n")}
-}
-
-func tagsStep(tags ...string) ghStep {
-	return ghStep{Args: []string{"--paginate", api + "/tags?per_page=100", ".[].name"}, Output: strings.Join(tags, "\n")}
-}
-
-func compareStep(tag, sha, status string) ghStep {
-	return ghStep{Args: []string{api + "/compare/" + tag + "..." + sha + "?per_page=1", "--jq", ".status"}, Output: status}
-}
-
-func notesStep(sha, content string) ghStep {
-	return ghStep{Args: []string{api + "/contents/RELEASE_NOTES.md?ref=" + sha}, Output: content}
-}
-
-func runWithGH(t *testing.T, args []string, steps ...ghStep) (string, error) {
-	dir := t.TempDir()
-	t.Setenv("RELEASE_TEST_DIR", dir)
-	path := filepath.Join(dir, "steps.json")
-	data, err := json.Marshal(steps)
-	if err != nil {
-		t.Fatal(err)
+// versionStep answers the release and tag lookup with found, where a zero ID
+// or empty Kind means GitHub has no such release or tag.
+func versionStep(version string, found releaseLookup) apiStep {
+	release, ref := "null", "null"
+	if found.ID != 0 {
+		release = fmt.Sprintf(`{"databaseId":%d}`, found.ID)
 	}
-	if err := os.WriteFile(path, data, 0o600); err != nil {
-		t.Fatal(err)
+	if found.Kind != "" {
+		ref = fmt.Sprintf(`{"target":{"__typename":%q,"oid":%q}}`, found.Kind, found.OID)
 	}
+	return apiStep{Path: "graphql", Vars: map[string]string{"owner": "example", "name": "product", "version": version, "ref": "refs/tags/" + version},
+		Output: graphqlData(`{"release":` + release + `,"ref":` + ref + `}`)}
+}
+
+func releasesStep(tags ...string) apiStep {
+	items := make([]string, len(tags))
+	for i, tag := range tags {
+		items[i] = fmt.Sprintf(`{"tag_name":%q,"draft":false}`, tag)
+	}
+	return apiStep{Path: api + "/releases?per_page=100", Output: "[" + strings.Join(items, ",") + "]"}
+}
+
+// tagsStep lists tags over two pages to follow the Link header.
+func tagsStep(tags ...string) []apiStep {
+	page := func(tags []string) string {
+		items := make([]string, len(tags))
+		for i, tag := range tags {
+			items[i] = fmt.Sprintf(`{"name":%q}`, tag)
+		}
+		return "[" + strings.Join(items, ",") + "]"
+	}
+	const next = "https://api.github.com/repositories/1/tags?per_page=100&page=2"
+	n := len(tags) / 2
+	return []apiStep{
+		{Path: api + "/tags?per_page=100", Output: page(tags[:n]), Link: `<` + next + `>; rel="next", <` + next + `>; rel="last"`},
+		{Path: next, Output: page(tags[n:])},
+	}
+}
+
+func compareStep(tag, sha, status string) apiStep {
+	return apiStep{Path: api + "/compare/" + tag + "..." + sha + "?per_page=1", Output: `{"status":"` + status + `"}`}
+}
+
+func notesStep(sha, content string) apiStep {
+	return apiStep{Path: api + "/contents/RELEASE_NOTES.md?ref=" + sha, Output: content}
+}
+
+// assetsStep answers the previous release's downloads.
+func assetsStep(tag string) apiStep {
+	return apiStep{Path: api + "/releases/tags/" + tag, Output: `{"assets":[]}`}
+}
+
+// serveGitHub replaces http.DefaultTransport with a fakeGitHub for the test.
+func serveGitHub(t *testing.T, steps ...apiStep) *fakeGitHub {
+	f := &fakeGitHub{t: t, steps: slices.Clone(steps)}
+	prev := http.DefaultTransport
+	http.DefaultTransport = f
+	t.Cleanup(func() { http.DefaultTransport = prev })
+	return f
+}
+
+func runWithAPI(t *testing.T, args []string, steps ...apiStep) (string, error) {
+	f := serveGitHub(t, steps...)
 	var out bytes.Buffer
-	err = run(t.Context(), args, &out)
-	left, readErr := os.ReadFile(path)
-	if readErr != nil || string(left) != "[]" {
-		t.Fatalf("unconsumed calls %s, %v; command returned %v", left, readErr, err)
+	err := run(t.Context(), args, &out)
+	if len(f.steps) != 0 {
+		t.Fatalf("unconsumed requests %+v; command returned %v", f.steps, err)
 	}
 	return out.String(), err
 }
 
-//nolint:paralleltest // Subtests share the process working directory, PATH and the fake gh environment.
+//nolint:paralleltest // Subtests share the process working directory, environment and HTTP transport.
 func TestRun(t *testing.T) {
 	t.Run("check working copy offline", func(t *testing.T) {
 		t.Setenv("PATH", t.TempDir())
@@ -202,26 +262,7 @@ func TestRun(t *testing.T) {
 			}
 		})
 	})
-	exe, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	bin := t.TempDir()
-	name := "gh"
-	if runtime.GOOS == "windows" {
-		name += ".exe"
-	}
-	// Copy instead of hard-linking: GOTMPDIR and the test's temp directory
-	// can live on different volumes.
-	data, err := os.ReadFile(exe)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(bin, name), data, 0o755); err != nil { // #nosec G703 -- The destination is the test's temp directory and the fixed gh executable name.
-		t.Fatal(err)
-	}
-	t.Setenv("RELEASE_TEST_GH", "1")
-	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("GH_TOKEN", token)
 	t.Chdir(t.TempDir())
 	for _, args := range [][]string{{"init", "-q"}, {"remote", "add", "origin", "https://github.com/example/product"}} {
 		if out, err := exec.CommandContext(t.Context(), "git", args...).CombinedOutput(); err != nil {
@@ -234,10 +275,10 @@ func TestRun(t *testing.T) {
 		calls := f.candidateSteps("null")
 		calls = slices.Insert(calls, 1, tipStep(f.parent))
 		calls = append(calls,
-			ghStep{Args: []string{api + "/contents/go.mod?ref=" + f.parent}, Output: "module github.com/example/product"},
+			apiStep{Path: api + "/contents/go.mod?ref=" + f.parent, Output: "module github.com/example/product"},
 			recentRunsStep("check.yml", workflowRun("push", "trunk", f.parent, "completed", "success")),
 		)
-		out, err := runWithGH(t, []string{"prepare", version, "--commit", f.parent, "--require-ci", "check.yml"}, calls...)
+		out, err := runWithAPI(t, []string{"prepare", version, "--commit", f.parent, "--require-ci", "check.yml"}, calls...)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -255,10 +296,13 @@ func TestRun(t *testing.T) {
 	const version = "v1.0.0"
 	const runURL = repoURL + "/actions/runs/254"
 	repo := repoStep("null")
-	candidate := []ghStep{repo, tipStep(historySHA), notesStep(historySHA, notes)}
-	free := versionStep(version, "{}")
+	candidate := []apiStep{repo, tipStep(historySHA), notesStep(historySHA, notes)}
+	free := versionStep(version, releaseLookup{})
 	pinned := slices.Insert(slices.Clone(candidate), 2, free)
-	dispatch := ghStep{Args: []string{"api", "--hostname", "github.com", "--method", "POST", "-H", "X-GitHub-Api-Version: 2026-03-10", api + "/actions/workflows/release-start.yml/dispatches", "-f", "ref=trunk", "-f", "inputs[version]=" + version, "-f", "inputs[commit]=" + historySHA, "--jq", ".html_url // empty"}, Output: runURL}
+	dispatchStep := func(inputs string) apiStep {
+		return apiStep{Method: "POST", Path: api + "/actions/workflows/release-start.yml/dispatches", JSON: `{"ref":"trunk","inputs":{` + inputs + `}}`, Output: `{"html_url":"` + runURL + `"}`}
+	}
+	dispatch := dispatchStep(`"version":"` + version + `","commit":"` + historySHA + `"`)
 	start := []string{"start", version, "--commit", historySHA}
 	t.Run("short lived backport branch", func(t *testing.T) {
 		const branchName = "fix/owner's-timeout"
@@ -266,21 +310,18 @@ func TestRun(t *testing.T) {
 		const base = "v1.0.0"
 		const latest = "v1.1.0"
 		args := []string{"start", branchVersion, "--branch", branchName}
-		branchTip := ghStep{Args: []string{api + "/commits/refs%2Fheads%2Ffix%2Fowner%27s-timeout"}, Output: historySHA}
-		calls := []ghStep{repoStep(`{"tagName":"v1.1.0"}`), branchTip, versionStep(branchVersion, "{}"), notesStep(historySHA, notes), releasesStep(base, latest)}
-		probe := func(newer, prior string, extra ...ghStep) []ghStep {
+		branchTip := apiStep{Path: api + "/commits/refs%2Fheads%2Ffix%2Fowner%27s-timeout", Output: `{"sha":"` + historySHA + `"}`}
+		calls := []apiStep{repoStep(`{"tagName":"v1.1.0"}`), branchTip, versionStep(branchVersion, releaseLookup{}), notesStep(historySHA, notes), releasesStep(base, latest)}
+		probe := func(newer, prior string, extra ...apiStep) []apiStep {
 			return append(append(slices.Clone(calls), compareStep(latest, historySHA, newer), compareStep(base, historySHA, prior)), extra...)
 		}
 		t.Run("valid", func(t *testing.T) {
-			send := dispatch
-			send.Args = slices.Clone(send.Args)
-			send.Args[slices.Index(send.Args, "inputs[version]="+version)] = "inputs[version]=" + branchVersion
-			send.Args = slices.Insert(send.Args, len(send.Args)-2, "-f", "inputs[branch]="+branchName)
-			got, err := runWithGH(t, args, probe("diverged", "ahead", send)...)
+			send := dispatchStep(`"version":"` + branchVersion + `","commit":"` + historySHA + `","branch":"` + branchName + `"`)
+			got, err := runWithAPI(t, args, probe("diverged", "ahead", send)...)
 			if err != nil || got != runURL+"\n" {
 				t.Fatalf("dispatch returned %q, %v", got, err)
 			}
-			got, err = runWithGH(t, append([]string{"preview"}, args[1:]...), probe("behind", "ahead", ghStep{Args: []string{"release", "view", "--", base}, Output: "[]"})...)
+			got, err = runWithAPI(t, append([]string{"preview"}, args[1:]...), probe("behind", "ahead", assetsStep(base))...)
 			want := fmt.Sprintf(`Release     %s %s
 Commit      %s
 Branch      %s
@@ -306,8 +347,8 @@ Start command
 			// The most recent prerelease supplies the changelog while the last
 			// stable patch still has to be present in the reviewed history.
 			rc := "v1.0.1-rc.1"
-			prerelease := append(slices.Clone(calls[:4]), releasesStep(base, rc, latest), compareStep(latest, historySHA, "diverged"), compareStep(rc, historySHA, "ahead"), compareStep(base, historySHA, "ahead"), ghStep{Args: []string{"release", "view", "--", rc}, Output: "[]"})
-			got, err = runWithGH(t, append([]string{"preview"}, args[1:]...), prerelease...)
+			prerelease := append(slices.Clone(calls[:4]), releasesStep(base, rc, latest), compareStep(latest, historySHA, "diverged"), compareStep(rc, historySHA, "ahead"), compareStep(base, historySHA, "ahead"), assetsStep(rc))
+			got, err = runWithAPI(t, append([]string{"preview"}, args[1:]...), prerelease...)
 			want = strings.ReplaceAll(want, base, rc)
 			if err != nil || got != want {
 				t.Fatalf("preview with prerelease base returned %q, %v; want %q", got, err, want)
@@ -318,23 +359,23 @@ Start command
 				{"ahead", "ahead", "already contains v1.1.0"},
 				{"diverged", "diverged", "must include"},
 			} {
-				if _, err := runWithGH(t, args, probe(tc.newer, tc.prior)...); err == nil || !strings.Contains(err.Error(), tc.want) {
+				if _, err := runWithAPI(t, args, probe(tc.newer, tc.prior)...); err == nil || !strings.Contains(err.Error(), tc.want) {
 					t.Fatalf("got %v, want %s", err, tc.want)
 				}
 			}
 			const future = "v1.20.1"
 			forward := []string{"start", future, "--branch", branchName}
-			if _, err := runWithGH(t, forward, calls[0], branchTip, versionStep(future, "{}"), calls[3], calls[4], compareStep("v1.1.0", historySHA, "diverged"), compareStep("v1.0.0", historySHA, "ahead")); err == nil || !strings.Contains(err.Error(), "must include v1.1.0") {
+			if _, err := runWithAPI(t, forward, calls[0], branchTip, versionStep(future, releaseLookup{}), calls[3], calls[4], compareStep("v1.1.0", historySHA, "diverged"), compareStep("v1.0.0", historySHA, "ahead")); err == nil || !strings.Contains(err.Error(), "must include v1.1.0") {
 				t.Fatalf("forward release from stale branch: %v", err)
 			}
 
-			if _, err := runWithGH(t, args[:2], calls[0], tipStep(historySHA), calls[2], calls[3], calls[4], compareStep(base, historySHA, "ahead")); err == nil || !strings.Contains(err.Error(), "select the branch") {
+			if _, err := runWithAPI(t, args[:2], calls[0], tipStep(historySHA), calls[2], calls[3], calls[4], compareStep(base, historySHA, "ahead")); err == nil || !strings.Contains(err.Error(), "select the branch") {
 				t.Fatalf("implicit default backport: %v", err)
 			}
-			if _, err := runWithGH(t, append(slices.Clone(args), "--commit", foreignSHA), calls[0], branchTip); err == nil || !strings.Contains(err.Error(), branchName) {
+			if _, err := runWithAPI(t, append(slices.Clone(args), "--commit", foreignSHA), calls[0], branchTip); err == nil || !strings.Contains(err.Error(), branchName) {
 				t.Fatalf("stale branch SHA: %v", err)
 			}
-			if _, err := runWithGH(t, forward[:2], calls[0], tipStep(historySHA), versionStep(future, "{}"), calls[3], calls[4], compareStep(latest, historySHA, "diverged"), compareStep(base, historySHA, "ahead")); err == nil || !strings.Contains(err.Error(), "must include "+latest) {
+			if _, err := runWithAPI(t, forward[:2], calls[0], tipStep(historySHA), versionStep(future, releaseLookup{}), calls[3], calls[4], compareStep(latest, historySHA, "diverged"), compareStep(base, historySHA, "ahead")); err == nil || !strings.Contains(err.Error(), "must include "+latest) {
 				t.Fatalf("default branch missing latest hotfix: %v", err)
 			}
 			for _, tc := range []struct{ tag, want string }{
@@ -342,7 +383,7 @@ Start command
 				{"v1.0.2", "already has a newer patch"},
 			} {
 				steps := append(slices.Clone(calls[:4]), releasesStep(tc.tag, latest), compareStep(latest, historySHA, "diverged"), compareStep(tc.tag, historySHA, "diverged"))
-				if _, err := runWithGH(t, args, steps...); err == nil || !strings.Contains(err.Error(), tc.want) {
+				if _, err := runWithAPI(t, args, steps...); err == nil || !strings.Contains(err.Error(), tc.want) {
 					t.Fatalf("got %v, want %s", err, tc.want)
 				}
 			}
@@ -351,7 +392,7 @@ Start command
 
 	t.Run("check-ci", func(t *testing.T) {
 		args := []string{"check-ci", version, "--commit", historySHA, "--require-ci", "test.yml"}
-		module := ghStep{Args: []string{api + "/contents/go.mod?ref=" + historySHA}, Output: "module github.com/example/product"}
+		module := apiStep{Path: api + "/contents/go.mod?ref=" + historySHA, Output: "module github.com/example/product"}
 		run := func(status, conclusion string) string {
 			return workflowRun("push", "trunk", historySHA, status, conclusion)
 		}
@@ -359,17 +400,17 @@ Start command
 		queued := recentRunsStep("test.yml", run("queued", ""))
 		// Runs of the same commit from another event or branch never count.
 		decoys := recentRunsStep("test.yml", workflowRun("workflow_dispatch", "trunk", historySHA, "completed", "success"), workflowRun("push", "fix", historySHA, "completed", "success"))
-		missing := []ghStep{decoys, pushRunsStep("test.yml", "trunk", historySHA)}
+		missing := []apiStep{decoys, pushRunsStep("test.yml", "trunk", historySHA)}
 		t.Run("valid", func(t *testing.T) {
 			t.Run("completed", func(t *testing.T) {
-				out, err := runWithGH(t, args, append(slices.Clone(candidate), module, ci)...)
+				out, err := runWithAPI(t, args, append(slices.Clone(candidate), module, ci)...)
 				if err != nil || out != "" {
 					t.Fatalf("got %q, %v", out, err)
 				}
 			})
 			t.Run("older than the recent runs", func(t *testing.T) {
 				older := pushRunsStep("test.yml", "trunk", historySHA, run("completed", "success"))
-				out, err := runWithGH(t, args, append(slices.Clone(candidate), module, decoys, older)...)
+				out, err := runWithAPI(t, args, append(slices.Clone(candidate), module, decoys, older)...)
 				if err != nil || out != "" {
 					t.Fatalf("got %q, %v", out, err)
 				}
@@ -378,7 +419,7 @@ Start command
 				synctest.Test(t, func(t *testing.T) {
 					steps := append(slices.Clone(candidate), module)
 					steps = append(append(steps, missing...), queued, ci)
-					got, err := runWithGH(t, args, steps...)
+					got, err := runWithAPI(t, args, steps...)
 					if err != nil || got != "" {
 						t.Fatalf("got %q, %v", got, err)
 					}
@@ -388,18 +429,18 @@ Start command
 		t.Run("error", func(t *testing.T) {
 			for _, tc := range []struct {
 				name     string
-				polls    []ghStep
+				polls    []apiStep
 				duration time.Duration
 				want     string
 			}{
 				{"missing after one minute", slices.Repeat(missing, 6), time.Minute, "no test.yml push CI run for " + historySHA + " on trunk within a minute; push the commit to trunk or check " + repoURL + "/actions/workflows/test.yml"},
-				{"queued for one hour after discovery", append(slices.Clone(missing), slices.Repeat([]ghStep{queued}, 360)...), 10*time.Second + time.Hour, "test.yml push CI at " + historySHA + " still queued after an hour: https://github.com/example/product/actions/runs/3"},
+				{"queued for one hour after discovery", append(slices.Clone(missing), slices.Repeat([]apiStep{queued}, 360)...), 10*time.Second + time.Hour, "test.yml push CI at " + historySHA + " still queued after an hour: https://github.com/example/product/actions/runs/3"},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
 					synctest.Test(t, func(t *testing.T) {
 						since := time.Now()
 						steps := append(slices.Clone(candidate), module)
-						out, err := runWithGH(t, args, append(steps, tc.polls...)...)
+						out, err := runWithAPI(t, args, append(steps, tc.polls...)...)
 						if err == nil || err.Error() != tc.want || out != "" || time.Since(since) != tc.duration {
 							t.Fatalf("got %q, %v after %v", out, err, time.Since(since))
 						}
@@ -411,13 +452,13 @@ Start command
 	t.Run("valid", func(t *testing.T) {
 		t.Run("dispatch remote default branch tip", func(t *testing.T) {
 			commit := tipStep(historySHA)
-			got, err := runWithGH(t, []string{"start", version}, repo, commit, free, notesStep(historySHA, notes), dispatch)
+			got, err := runWithAPI(t, []string{"start", version}, repo, commit, free, notesStep(historySHA, notes), dispatch)
 			if err != nil || got != runURL+"\n" {
 				t.Fatalf("got %q, %v; want %q", got, err, runURL)
 			}
 		})
 		t.Run("dispatch reviewed candidate", func(t *testing.T) {
-			got, err := runWithGH(t, start, append(slices.Clone(pinned), dispatch)...)
+			got, err := runWithAPI(t, start, append(slices.Clone(pinned), dispatch)...)
 			if err != nil || got != runURL+"\n" {
 				t.Fatalf("got %q, %v; want %q", got, err, runURL)
 			}
@@ -425,11 +466,11 @@ Start command
 		t.Run("changelog in public body before the documentation queue", func(t *testing.T) {
 			const tag = "v0.3.0"
 			queue := strings.Repeat("- Update the installation guide.\n", 8)
-			steps := []ghStep{repoStep(`{"tagName":"v0.3.0"}`), tipStep(historySHA), free, notesStep(historySHA, "# Pending release notes\n\n"+body+"\n\n## Documentation updates\n"+queue),
+			steps := []apiStep{repoStep(`{"tagName":"v0.3.0"}`), tipStep(historySHA), free, notesStep(historySHA, "# Pending release notes\n\n"+body+"\n\n## Documentation updates\n"+queue),
 				releasesStep("v2.0.0", tag, "v0.2.0", "v0.10.0", "nightly"),
 				compareStep("v0.10.0", historySHA, "diverged"), compareStep(tag, historySHA, "ahead"),
-				{Args: []string{"release", "view", "--", tag}, Output: "[]"}}
-			got, err := runWithGH(t, []string{"preview", version}, steps...)
+				assetsStep(tag)}
+			got, err := runWithAPI(t, []string{"preview", version}, steps...)
 			_, rest, ok := strings.Cut(got, "\nGitHub release body\n\n")
 			public, rest, queued := strings.Cut(rest, "\n\nQueued documentation updates\n\n")
 			docs, _, _ := strings.Cut(rest, "\nStart command\n")
@@ -443,7 +484,7 @@ Start command
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { _ = os.Remove("go.mod") })
-			got, err := runWithGH(t, []string{"preview", version}, append(slices.Clone(pinned), releasesStep())...)
+			got, err := runWithAPI(t, []string{"preview", version}, append(slices.Clone(pinned), releasesStep())...)
 			if err != nil || !strings.HasSuffix(got, "\nStart command\n  go tool release start "+version+" --commit "+historySHA+"\n") {
 				t.Fatalf("got %q, %v", got, err)
 			}
@@ -461,10 +502,9 @@ Start command
 			{"propose the next major above v0", breakingNotes, "v1.2.3", []string{"v1.2.3", "v1.2.2"}, "v2.0.0"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				steps := []ghStep{repoStep(`{"tagName":"` + tc.latest + `"}`), tipStep(historySHA), notesStep(historySHA, tc.notes),
-					tagsStep(tc.tags...), versionStep(tc.version, "{}"), releasesStep(tc.latest), compareStep(tc.latest, historySHA, "ahead"),
-					{Args: []string{"release", "view", "--", tc.latest}, Output: "[]"}}
-				got, err := runWithGH(t, []string{"preview"}, steps...)
+				steps := append([]apiStep{repoStep(`{"tagName":"` + tc.latest + `"}`), tipStep(historySHA), notesStep(historySHA, tc.notes)}, tagsStep(tc.tags...)...)
+				steps = append(steps, versionStep(tc.version, releaseLookup{}), releasesStep(tc.latest), compareStep(tc.latest, historySHA, "ahead"), assetsStep(tc.latest))
+				got, err := runWithAPI(t, []string{"preview"}, steps...)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -480,13 +520,13 @@ Start command
 			name  string
 			args  []string
 			sha   string
-			steps []ghStep
+			steps []apiStep
 		}{
-			{"first release on remote default", []string{"preview", version}, defaultSHA, []ghStep{repo, tipStep(defaultSHA), free, notesStep(defaultSHA, firstNotes), releasesStep()}},
-			{"explicit default-branch tip", []string{"preview", "v1.0.0-rc.1", "--commit", historySHA}, historySHA, []ghStep{repo, tipStep(historySHA), versionStep("v1.0.0-rc.1", "{}"), notesStep(historySHA, firstNotes), releasesStep()}},
+			{"first release on remote default", []string{"preview", version}, defaultSHA, []apiStep{repo, tipStep(defaultSHA), free, notesStep(defaultSHA, firstNotes), releasesStep()}},
+			{"explicit default-branch tip", []string{"preview", "v1.0.0-rc.1", "--commit", historySHA}, historySHA, []apiStep{repo, tipStep(historySHA), versionStep("v1.0.0-rc.1", releaseLookup{}), notesStep(historySHA, firstNotes), releasesStep()}},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				got, err := runWithGH(t, tc.args, tc.steps...)
+				got, err := runWithAPI(t, tc.args, tc.steps...)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -510,13 +550,13 @@ Start command
 	})
 	t.Run("error", func(t *testing.T) {
 		failedDispatch := dispatch
-		failedDispatch.Fail = true
+		failedDispatch.Status = http.StatusInternalServerError
 		noURL := dispatch
-		noURL.Output = ""
+		noURL.Output = "{}"
 		for _, tc := range []struct {
 			name  string
 			args  []string
-			steps []ghStep
+			steps []apiStep
 			want  string
 		}{
 			{"invalid branch", []string{"start", version, "--branch", "fix..bug"}, nil, "literal short Git branch"},
@@ -524,29 +564,60 @@ Start command
 			{"missing check-ci workflow", []string{"check-ci", version, "--commit", historySHA}, nil, "requires --require-ci"},
 			{"missing asset directory", []string{"publish-assets", version, "--commit", historySHA, "--require-ci", "check.yml"}, nil, "usage:"},
 			{"missing asset CI workflow", []string{"publish-assets", version, "--commit", historySHA, "--assets", "."}, nil, "usage:"},
-			{"unresolvable default branch", []string{"start", version}, []ghStep{repo, {Args: tipStep("").Args, Fail: true}}, "resolve published commit trunk"},
+			{"unresolvable default branch", []string{"start", version}, []apiStep{repo, {Path: tipStep("").Path, Status: http.StatusNotFound}}, "resolve published commit trunk"},
 			{"missing publish commit", []string{"publish-module", version}, nil, "requires --commit"},
 			{"empty version", []string{"preview", ""}, nil, "expected a full semantic version"},
-			{"propose next without a stable tag", []string{"preview"}, []ghStep{repo, tipStep(historySHA), notesStep(historySHA, notes), tagsStep("nightly", "v1.0.0-rc.1")}, "no published stable semver tag"},
-			{"propose an already used version", []string{"preview"}, []ghStep{repoStep(`{"tagName":"v1.0.0"}`), tipStep(historySHA), notesStep(historySHA, notes), tagsStep("v1.0.0"), versionStep("v1.0.1", `{"kind":"Tag","oid":"`+defaultSHA+`"}`)}, "already has a tag or release"},
+			{"propose next without a stable tag", []string{"preview"}, append([]apiStep{repo, tipStep(historySHA), notesStep(historySHA, notes)}, tagsStep("nightly", "v1.0.0-rc.1")...), "no published stable semver tag"},
+			{"propose an already used version", []string{"preview"}, append(append([]apiStep{repoStep(`{"tagName":"v1.0.0"}`), tipStep(historySHA), notesStep(historySHA, notes)}, tagsStep("v1.0.0")...), versionStep("v1.0.1", releaseLookup{Kind: "Tag", OID: defaultSHA})), "already has a tag or release"},
 			{"build metadata", []string{"preview", "v1.0.0+local"}, nil, "expected a full semantic version"},
-			{"tag without a release", []string{"preview", version}, []ghStep{repo, tipStep(historySHA), versionStep(version, `{"kind":"Tag","oid":"`+defaultSHA+`"}`)}, "already has a tag or release"},
-			{"draft without a tag", start, []ghStep{repo, tipStep(historySHA), versionStep(version, `{"id":42}`)}, "already has a tag or release"},
-			{"published release", start, []ghStep{repo, tipStep(historySHA), versionStep(version, `{"id":42,"kind":"Commit","oid":"`+defaultSHA+`"}`)}, "already has a tag or release"},
-			{"stale preview", []string{"preview", version, "--commit", foreignSHA}, []ghStep{repo, tipStep(defaultSHA)}, "not the tip of trunk"},
-			{"stale start", start, []ghStep{repo, tipStep(defaultSHA)}, "not the tip of trunk"},
-			{"stale build", []string{"prepare", version, "--commit", historySHA, "--require-ci", "ci.yml"}, []ghStep{repo, tipStep(defaultSHA)}, "not the tip of trunk"},
+			{"tag without a release", []string{"preview", version}, []apiStep{repo, tipStep(historySHA), versionStep(version, releaseLookup{Kind: "Tag", OID: defaultSHA})}, "already has a tag or release"},
+			{"draft without a tag", start, []apiStep{repo, tipStep(historySHA), versionStep(version, releaseLookup{ID: 42})}, "already has a tag or release"},
+			{"published release", start, []apiStep{repo, tipStep(historySHA), versionStep(version, releaseLookup{ID: 42, Kind: "Commit", OID: defaultSHA})}, "already has a tag or release"},
+			{"unavailable repository", start, []apiStep{{Path: repo.Path, Vars: repo.Vars, Output: graphqlData("null")}}, "repository example/product unavailable"},
+			{"repository lost during lookup", start, []apiStep{repo, tipStep(historySHA), {Path: free.Path, Vars: free.Vars, Output: graphqlData("null")}}, "look up release and tag " + version + ": repository unavailable"},
+			{"stale preview", []string{"preview", version, "--commit", foreignSHA}, []apiStep{repo, tipStep(defaultSHA)}, "not the tip of trunk"},
+			{"stale start", start, []apiStep{repo, tipStep(defaultSHA)}, "not the tip of trunk"},
+			{"stale build", []string{"prepare", version, "--commit", historySHA, "--require-ci", "ci.yml"}, []apiStep{repo, tipStep(defaultSHA)}, "not the tip of trunk"},
 			{"workflow unavailable", start, append(slices.Clone(pinned), failedDispatch), "before retrying"},
 			{"dispatch response lost", start, append(slices.Clone(pinned), noURL), "before retrying"},
-			{"title-only release", start, []ghStep{repo, tipStep(historySHA), free, notesStep(historySHA, "# Pending release notes\n")}, "add public release notes"},
-			{"empty public notes", start, []ghStep{repo, tipStep(historySHA), free, notesStep(historySHA, "# Pending release notes\n\n## Documentation updates\n- Guide only.")}, "add public release notes"},
+			{"title-only release", start, []apiStep{repo, tipStep(historySHA), free, notesStep(historySHA, "# Pending release notes\n")}, "add public release notes"},
+			{"empty public notes", start, []apiStep{repo, tipStep(historySHA), free, notesStep(historySHA, "# Pending release notes\n\n## Documentation updates\n- Guide only.")}, "add public release notes"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				got, err := runWithGH(t, tc.args, tc.steps...)
+				got, err := runWithAPI(t, tc.args, tc.steps...)
 				if err == nil || !strings.Contains(err.Error(), tc.want) || got != "" {
 					t.Fatalf("output %q, error %v, want %q", got, err, tc.want)
 				}
 			})
+		}
+	})
+}
+
+func TestParseOrigin(t *testing.T) {
+	t.Parallel()
+
+	t.Run("valid", func(t *testing.T) {
+		t.Parallel()
+
+		for origin, want := range map[string]repositoryID{
+			"https://github.com/example/product":           {"github.com", "example", "product"},
+			"https://user@GitHub.com/example/product.git/": {"github.com", "example", "product"},
+			"ssh://git@ghe.example.com:2222/team/tool.git": {"ghe.example.com", "team", "tool"},
+			"git@github.com:example/product.git":           {"github.com", "example", "product"},
+			"github.com:example/product":                   {"github.com", "example", "product"},
+		} {
+			if got, err := parseOrigin(origin); err != nil || got != want {
+				t.Fatalf("%s: got %+v, %v; want %+v", origin, got, err, want)
+			}
+		}
+	})
+	t.Run("error", func(t *testing.T) {
+		t.Parallel()
+
+		for _, origin := range []string{"/srv/git/product.git", "file:///srv/product.git", "file://github.com/example/product", "ssh:///example/product", "https://github.com/example", "https://github.com/a/b/c", "git@github.com:product.git", "git@github.com?x:example/product", "a@b@github.com:example/product"} {
+			if got, err := parseOrigin(origin); err == nil {
+				t.Fatalf("%s: accepted as %+v", origin, got)
+			}
 		}
 	})
 }

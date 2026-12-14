@@ -1,9 +1,7 @@
 package main
 
 import (
-	"bytes"
 	"context"
-	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -58,7 +56,7 @@ func (m *publisher) publish(ctx context.Context, out io.Writer, workflow string)
 			if slices.Contains(names, checksumFile) {
 				names = []string{checksumFile}
 			}
-			writeErr := m.assets.upload(ctx, m.repo.URL, m.version, names)
+			writeErr := m.assets.upload(ctx, m.repo.gh, state.release.UploadURL, names)
 			state, err = m.lookup(ctx)
 			if err == nil && state.release == nil {
 				err = errors.New("draft disappeared after upload")
@@ -114,19 +112,13 @@ func (m *publisher) write(ctx context.Context, existing *githubRelease, draft bo
 		}
 		payload["make_latest"] = latest
 	}
-	data, err := json.Marshal(payload)
-	if err != nil {
-		return err
-	}
-	_, err = commandOutput(ctx, bytes.NewReader(data), "gh", "api", "--hostname", m.repo.host,
-		"--method", method, path, "--input", "-", "--silent")
-	return err
+	return m.repo.gh.sendJSON(ctx, method, path, "", payload, nil)
 }
 
 // requireCI checks the candidate’s root module path and waits for its push CI.
 func (m *publisher) requireCI(ctx context.Context, workflow string) error {
 	r := m.repo
-	data, err := output(ctx, "gh", "api", "--hostname", r.host, "-H", "Accept: application/vnd.github.raw+json", r.api()+"/contents/go.mod?ref="+m.sha)
+	data, err := r.gh.getRaw(ctx, r.api()+"/contents/go.mod?ref="+m.sha)
 	if err != nil {
 		return fmt.Errorf("read go.mod at %s: %w", m.sha, err)
 	}
@@ -198,7 +190,7 @@ func (m *publisher) requireCI(ctx context.Context, workflow string) error {
 // TODO: A run both missing from the lagging index and older than the 100
 // newest runs of workflow is not found; no release has hit this yet. If one
 // does, replace the two single-page queries with an iter.Seq2[ciRun, error]
-// that follows the Link rel="next" header (gh api --include) page by page,
+// that follows the Link rel="next" header page by page,
 // stops when the caller finds a match, and caps the pages per poll: requireCI
 // polls every 10s for up to an hour, and a missing run scans every page.
 func (m *publisher) findCIRun(ctx context.Context, workflow string) (*ciRun, error) {
@@ -208,18 +200,13 @@ func (m *publisher) findCIRun(ctx context.Context, workflow string) (*ciRun, err
 		"per_page=100",
 		"event=push&branch=" + url.QueryEscape(r.releaseBranch) + "&head_sha=" + m.sha + "&per_page=100",
 	} {
-		data, err := output(ctx, "gh", "api", "--hostname", r.host, path+query, "--jq",
-			"[.workflow_runs[] | {event, head_branch, head_sha, status, conclusion, html_url}]")
-		if err != nil {
+		var list ciRunList
+		if err := r.gh.getJSON(ctx, path+query, &list); err != nil {
 			return nil, err
 		}
-		var runs []ciRun
-		if err := json.Unmarshal(data, &runs); err != nil {
-			return nil, fmt.Errorf("read %s push CI runs: %w", workflow, err)
-		}
 		// GitHub lists the newest run first.
-		for i := range runs {
-			if run := &runs[i]; run.Event == "push" && run.HeadBranch == r.releaseBranch && run.HeadSHA == m.sha {
+		for i := range list.Runs {
+			if run := &list.Runs[i]; run.Event == "push" && run.HeadBranch == r.releaseBranch && run.HeadSHA == m.sha {
 				return run, nil
 			}
 		}
@@ -236,12 +223,10 @@ func (m *publisher) lookup(ctx context.Context) (*releaseState, error) {
 	state := &releaseState{tagSHA: found.OID}
 	switch found.Kind {
 	case "Tag":
-		data, err := output(ctx, "gh", "api", "--hostname", r.host,
-			r.api()+"/commits/"+url.PathEscape("refs/tags/"+m.version), "--jq", ".sha")
+		state.tagSHA, err = r.commitSHA(ctx, "refs/tags/"+m.version)
 		if err != nil {
 			return nil, fmt.Errorf("resolve annotated tag %s: %w", m.version, err)
 		}
-		state.tagSHA = strings.TrimSpace(string(data))
 		if !fullSHA.MatchString(state.tagSHA) {
 			return nil, fmt.Errorf("unresolved annotated tag %s", m.version)
 		}
@@ -254,15 +239,11 @@ func (m *publisher) lookup(ctx context.Context) (*releaseState, error) {
 		return nil, fmt.Errorf("tag %s points to %s", m.version, found.Kind)
 	}
 	if found.ID != 0 {
-		data, err := output(ctx, "gh", "api", "--hostname", r.host, r.api()+"/releases/"+strconv.FormatInt(found.ID, 10))
-		if err != nil {
-			return nil, err
-		}
 		var release githubRelease
-		if err := json.Unmarshal(data, &release); err != nil {
+		if err := r.gh.getJSON(ctx, r.api()+"/releases/"+strconv.FormatInt(found.ID, 10), &release); err != nil {
 			return nil, err
 		}
-		if release.URL == "" || release.Assets == nil {
+		if release.URL == "" || release.UploadURL == "" || release.Assets == nil {
 			return nil, errors.New("incomplete GitHub release response")
 		}
 		state.release = &release
@@ -271,6 +252,10 @@ func (m *publisher) lookup(ctx context.Context) (*releaseState, error) {
 		return nil, err
 	}
 	return state, nil
+}
+
+type ciRunList struct {
+	Runs []ciRun `json:"workflow_runs"`
 }
 
 type ciRun struct {
@@ -283,9 +268,9 @@ type ciRun struct {
 }
 
 type releaseLookup struct {
-	ID   int64  `json:"id"`
-	Kind string `json:"kind"`
-	OID  string `json:"oid"`
+	ID   int64
+	Kind string
+	OID  string
 }
 
 type githubRelease struct {
@@ -296,6 +281,57 @@ type githubRelease struct {
 	Draft      bool          `json:"draft"`
 	Assets     []githubAsset `json:"assets"`
 	URL        string        `json:"html_url"`
+	UploadURL  string        `json:"upload_url"`
+}
+
+// releaseTag is the part of a listed release that selects published tags.
+type releaseTag struct {
+	Tag   string `json:"tag_name"`
+	Draft bool   `json:"draft"`
+}
+
+type githubCommit struct {
+	SHA string `json:"sha"`
+}
+
+type githubComparison struct {
+	Status string `json:"status"`
+}
+
+type githubTag struct {
+	Name string `json:"name"`
+}
+
+type workflowDispatch struct {
+	Ref    string            `json:"ref"`
+	Inputs map[string]string `json:"inputs"`
+}
+
+type workflowRunRef struct {
+	URL string `json:"html_url"`
+}
+
+// lookupQuery is the GraphQL answer for a version's release and tag.
+type lookupQuery struct {
+	Repository *lookupRepository `json:"repository"`
+}
+
+type lookupRepository struct {
+	Release *lookupRelease `json:"release"`
+	Ref     *lookupRef     `json:"ref"`
+}
+
+type lookupRelease struct {
+	DatabaseID int64 `json:"databaseId"`
+}
+
+type lookupRef struct {
+	Target lookupTarget `json:"target"`
+}
+
+type lookupTarget struct {
+	Typename string `json:"__typename"`
+	OID      string `json:"oid"`
 }
 
 type releaseState struct {

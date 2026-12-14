@@ -13,7 +13,13 @@ go install github.com/maruel/release@latest
 ```
 
 From a local checkout of this tool, use `go install .` to try that checkout's version.
-Run the installed command in the product repository with Git and an authenticated GitHub CLI available.
+Run the installed command in the product repository with Git available. The
+tool calls the GitHub API with the first token it finds: `GH_TOKEN` or
+`GITHUB_TOKEN` (`GH_ENTERPRISE_TOKEN` or `GITHUB_ENTERPRISE_TOKEN` for GitHub
+Enterprise Server), `gh auth token`, then the HTTPS credential Git stores for
+the host. Preview needs push access so GitHub reports draft releases; start also
+needs Actions write access. For a short-lived token, log in once with
+`gh auth login --expiring`; `gh auth token` then refreshes it as needed.
 
 ```sh
 release preview

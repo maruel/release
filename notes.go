@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"fmt"
-	"io"
 	"os"
 	"regexp"
 	"slices"
@@ -31,12 +30,9 @@ func checkNotes() error {
 		return err
 	}
 	defer func() { _ = file.Close() }()
-	src, err := io.ReadAll(io.LimitReader(file, maxReadSize+1))
+	src, err := readBounded(file)
 	if err != nil {
-		return err
-	}
-	if len(src) > maxReadSize {
-		return fmt.Errorf("%s exceeds %d bytes", notesFile, maxReadSize)
+		return fmt.Errorf("%s: %w", notesFile, err)
 	}
 	_, err = parseNotes(src)
 	return err

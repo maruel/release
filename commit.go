@@ -17,7 +17,7 @@ type gitRepository string
 // the index or worktree. The same parent and version must yield the same object on
 // the build and publish runners, even when they run days apart.
 func (r gitRepository) releaseCommit(ctx context.Context, c *candidate) (string, error) {
-	kind, err := commandOutput(ctx, strings.NewReader(c.sha+"\n"), "git", "cat-file", "--batch-check=%(objecttype)")
+	kind, err := git(ctx, strings.NewReader(c.sha+"\n"), "cat-file", "--batch-check=%(objecttype)")
 	if err != nil {
 		return "", err
 	}
@@ -26,11 +26,11 @@ func (r gitRepository) releaseCommit(ctx context.Context, c *candidate) (string,
 			return "", fmt.Errorf("fetch selected commit %s: %w", c.sha, err)
 		}
 	}
-	entries, err := output(ctx, "git", "ls-tree", "-z", c.sha)
+	entries, err := git(ctx, nil, "ls-tree", "-z", c.sha)
 	if err != nil {
 		return "", err
 	}
-	blob, err := commandOutput(ctx, bytes.NewReader(c.template), "git", "hash-object", "-w", "--stdin")
+	blob, err := git(ctx, bytes.NewReader(c.template), "hash-object", "-w", "--stdin")
 	if err != nil {
 		return "", err
 	}
@@ -58,11 +58,11 @@ func (r gitRepository) releaseCommit(ctx context.Context, c *candidate) (string,
 	if !found {
 		return "", fmt.Errorf("selected commit is missing %s", notesFile)
 	}
-	root, err := commandOutput(ctx, &tree, "git", "mktree", "-z")
+	root, err := git(ctx, &tree, "mktree", "-z")
 	if err != nil {
 		return "", err
 	}
-	date, err := output(ctx, "git", "show", "--no-patch", "--no-show-signature", "--format=%ct", c.sha)
+	date, err := git(ctx, nil, "show", "--no-patch", "--no-show-signature", "--format=%ct", c.sha)
 	if err != nil {
 		return "", err
 	}
@@ -70,7 +70,7 @@ func (r gitRepository) releaseCommit(ctx context.Context, c *candidate) (string,
 	// timezone, signing and encoding settings cannot change the release SHA.
 	identity := "github-actions[bot] <41898282+github-actions[bot]@users.noreply.github.com> " + strings.TrimSpace(string(date)) + " +0000"
 	msg := fmt.Sprintf("tree %s\nparent %s\nauthor %s\ncommitter %s\n\nRelease %s\n", bytes.TrimSpace(root), c.sha, identity, identity, c.version)
-	sha, err := commandOutput(ctx, strings.NewReader(msg), "git", "hash-object", "-t", "commit", "-w", "--stdin")
+	sha, err := git(ctx, strings.NewReader(msg), "hash-object", "-t", "commit", "-w", "--stdin")
 	return strings.TrimSpace(string(sha)), err
 }
 
@@ -109,7 +109,7 @@ func (r gitRepository) advanceRelease(ctx context.Context, c *candidate, branchN
 		if err := r.fetch(ctx, sha); err != nil {
 			return errors.Join(pushErr, err)
 		}
-		if _, err := output(ctx, "git", "merge-base", "--is-ancestor", c.releaseSHA, sha); err == nil {
+		if _, err := git(ctx, nil, "merge-base", "--is-ancestor", c.releaseSHA, sha); err == nil {
 			return nil
 		}
 	}
@@ -125,7 +125,7 @@ func (r gitRepository) remoteGit(ctx context.Context, args []string, ref string)
 	// Actions checkouts use persist-credentials: false. gh obtains the token
 	// for this host from its environment without writing a credential to disk.
 	cmd := append([]string{"-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential"}, args...)
-	return output(ctx, "git", append(cmd, string(r), ref)...)
+	return git(ctx, nil, append(cmd, string(r), ref)...)
 }
 
 func gitEnvironment() []string {

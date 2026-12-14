@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
@@ -72,7 +73,7 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	flags.SetOutput(io.Discard)
 	var commit, workflow, dir, built, selected string
 	flags.Func("branch", "published branch containing the reviewed fix", func(s string) error {
-		name, err := output(ctx, "git", "check-ref-format", "--branch", s)
+		name, err := git(ctx, nil, "check-ref-format", "--branch", s)
 		if err != nil || strings.TrimSuffix(string(name), "\n") != s {
 			return fmt.Errorf("expected a literal short Git branch name, got %q", s)
 		}
@@ -110,18 +111,30 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	if needsCI && workflow == "" {
 		return fmt.Errorf("%s requires --require-ci with a workflow filename", action)
 	}
-	origin, err := output(ctx, "git", "remote", "get-url", "origin")
+	origin, err := git(ctx, nil, "remote", "get-url", "origin")
 	if err != nil {
 		return fmt.Errorf("locate the checkout's origin: %w", err)
 	}
-	data, err := output(ctx, "gh", "repo", "view", "--json", "url,defaultBranchRef,latestRelease", "--", strings.TrimSpace(string(origin)))
+	id, err := parseOrigin(strings.TrimSpace(string(origin)))
 	if err != nil {
 		return err
 	}
-	var repo repository
-	if err := json.Unmarshal(data, &repo); err != nil {
+	gh, err := newGitHubClient(ctx, id.host)
+	if err != nil {
+		return err
+	}
+	var meta repositoryQuery
+	const query = `query($owner: String!, $name: String!) {
+	  repository(owner: $owner, name: $name) { url defaultBranchRef { name } latestRelease { tagName } }
+	}`
+	if err := gh.query(ctx, query, map[string]string{"owner": id.owner, "name": id.name}, &meta); err != nil {
 		return fmt.Errorf("read repository metadata: %w", err)
 	}
+	if meta.Repository == nil {
+		return fmt.Errorf("repository %s/%s unavailable on %s", id.owner, id.name, id.host)
+	}
+	repo := meta.Repository
+	repo.gh = gh
 	u, err := url.ParseRequestURI(repo.URL)
 	if err != nil || u.Hostname() == "" {
 		return fmt.Errorf("invalid repository URL %q", repo.URL)
@@ -175,7 +188,7 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	case "start":
 		return repo.start(ctx, out, c)
 	case "publish-module", "publish-assets", "check-ci", "prepare":
-		p := publisher{repo: &repo, candidate: c}
+		p := publisher{repo: repo, candidate: c}
 		if !publishing {
 			if err := p.requireCI(ctx, workflow); err != nil || action == "check-ci" {
 				return err
@@ -227,13 +240,20 @@ type candidate struct {
 	releaseSHA  string // Notes-only child used for the build and public tag.
 }
 
+// repositoryQuery is the GraphQL answer for the origin's repository; GitHub
+// resolves a renamed repository to its canonical URL.
+type repositoryQuery struct {
+	Repository *repository `json:"repository"`
+}
+
 type repository struct {
-	repositoryID `json:"-"` // Derived from the origin URL, not from gh.
+	repositoryID `json:"-"` // Derived from the canonical URL.
 
 	URL              string       `json:"url"`
 	DefaultBranchRef branch       `json:"defaultBranchRef"`
 	LatestRelease    *releaseInfo `json:"latestRelease"`
 
+	gh            *githubClient
 	releaseBranch string
 }
 
@@ -246,15 +266,21 @@ func (r *repository) branchTip(ctx context.Context) (string, error) {
 	if ref == "" {
 		return "", errors.New("the remote repository has no default branch")
 	}
-	data, err := output(ctx, "gh", "api", "--hostname", r.host, r.api()+"/commits/"+url.PathEscape("refs/heads/"+ref), "--jq", ".sha")
+	sha, err := r.commitSHA(ctx, "refs/heads/"+ref)
 	if err != nil {
 		return "", fmt.Errorf("resolve published commit %s: %w", ref, err)
 	}
-	sha := strings.TrimSpace(string(data))
 	if !fullSHA.MatchString(sha) {
 		return "", fmt.Errorf("unexpected commit %q for %s", sha, ref)
 	}
 	return sha, nil
+}
+
+// commitSHA resolves a ref, peeling an annotated tag.
+func (r *repository) commitSHA(ctx context.Context, ref string) (string, error) {
+	var commit githubCommit
+	err := r.gh.getJSON(ctx, r.api()+"/commits/"+url.PathEscape(ref), &commit)
+	return commit.SHA, err
 }
 
 func (r *repository) lookupVersion(ctx context.Context, version string) (*releaseLookup, error) {
@@ -266,18 +292,23 @@ func (r *repository) lookupVersion(ctx context.Context, version string) (*releas
 	    ref(qualifiedName: $ref) { target { __typename oid } }
 	  }
 	}`
-	data, err := output(ctx, "gh", "api", "graphql", "--hostname", r.host,
-		"-f", "query="+query, "-f", "owner="+r.owner, "-f", "name="+r.name,
-		"-f", "version="+version, "-f", "ref=refs/tags/"+version,
-		"--jq", `.data.repository // error("repository unavailable") | {id: .release.databaseId, kind: .ref.target.__typename, oid: .ref.target.oid}`)
-	if err != nil {
+	var data lookupQuery
+	vars := map[string]string{"owner": r.owner, "name": r.name, "version": version, "ref": "refs/tags/" + version}
+	if err := r.gh.query(ctx, query, vars, &data); err != nil {
 		return nil, fmt.Errorf("look up release and tag %s: %w", version, err)
 	}
-	var found releaseLookup
-	if err := json.Unmarshal(data, &found); err != nil {
-		return nil, err
+	if data.Repository == nil {
+		return nil, fmt.Errorf("look up release and tag %s: repository unavailable", version)
 	}
-	return &found, nil
+	found := &releaseLookup{}
+	if rel := data.Repository.Release; rel != nil {
+		found.ID = rel.DatabaseID
+	}
+	if ref := data.Repository.Ref; ref != nil {
+		found.Kind = ref.Target.Typename
+		found.OID = ref.Target.OID
+	}
+	return found, nil
 }
 
 func (r *repository) checkVersionFree(ctx context.Context, version string) error {
@@ -296,14 +327,13 @@ func (r *repository) checkVersionFree(ctx context.Context, version string) error
 // next major above it; any other release takes the next patch. Prerelease and
 // non-semver tags do not move the baseline.
 func (r *repository) nextVersion(ctx context.Context, breaking bool) (string, error) {
-	data, err := output(ctx, "gh", "api", "--hostname", r.host, "--paginate",
-		r.api()+"/tags?per_page=100", "--jq", ".[].name")
+	tags, err := r.gh.getPages[githubTag](ctx, r.api()+"/tags?per_page=100")
 	if err != nil {
 		return "", fmt.Errorf("list git tags: %w", err)
 	}
 	highest := ""
-	for tag := range strings.FieldsSeq(string(data)) {
-		if semver.Canonical(tag) == tag && semver.Prerelease(tag) == "" && semver.Compare(tag, highest) > 0 {
+	for _, t := range tags {
+		if tag := t.Name; semver.Canonical(tag) == tag && semver.Prerelease(tag) == "" && semver.Compare(tag, highest) > 0 {
 			highest = tag
 		}
 	}
@@ -331,7 +361,7 @@ func (r *repository) nextVersion(ctx context.Context, breaking bool) (string, er
 }
 
 func (r *repository) candidate(ctx context.Context, version, sha string) (*candidate, error) {
-	data, err := output(ctx, "gh", "api", "--hostname", r.host, "-H", "Accept: application/vnd.github.raw+json", r.api()+"/contents/"+notesFile+"?ref="+sha)
+	data, err := r.gh.getRaw(ctx, r.api()+"/contents/"+notesFile+"?ref="+sha)
 	if err != nil {
 		return nil, fmt.Errorf("read %s at %s: %w", notesFile, sha, err)
 	}
@@ -349,12 +379,16 @@ func (r *repository) candidate(ctx context.Context, version, sha string) (*candi
 // checkReleaseHistory validates the proposed version and selects the changelog base.
 // Later releases on top of the cleanup commit cannot become the base on a retry.
 func (r *repository) checkReleaseHistory(ctx context.Context, c *candidate) error {
-	data, err := output(ctx, "gh", "api", "--hostname", r.host, "--paginate",
-		r.api()+"/releases?per_page=100", "--jq", ".[] | select(.draft == false) | .tag_name")
+	releases, err := r.gh.getPages[releaseTag](ctx, r.api()+"/releases?per_page=100")
 	if err != nil {
 		return fmt.Errorf("list published releases: %w", err)
 	}
-	tags := strings.Fields(string(data))
+	var tags []string
+	for i := range releases {
+		if !releases[i].Draft {
+			tags = append(tags, releases[i].Tag)
+		}
+	}
 	semver.Sort(tags)
 	backport := r.isBackport(c.version)
 	sideBranch := r.releaseBranch != r.DefaultBranchRef.Name
@@ -415,12 +449,11 @@ func (r *repository) checkReleaseHistory(ctx context.Context, c *candidate) erro
 }
 
 func (r *repository) containsTag(ctx context.Context, sha, tag string) (bool, error) {
-	data, err := output(ctx, "gh", "api", "--hostname", r.host,
-		r.api()+"/compare/"+tag+"..."+sha+"?per_page=1", "--jq", ".status")
-	if err != nil {
+	var cmp githubComparison
+	if err := r.gh.getJSON(ctx, r.api()+"/compare/"+tag+"..."+sha+"?per_page=1", &cmp); err != nil {
 		return false, fmt.Errorf("compare %s to reviewed commit %s: %w", tag, sha, err)
 	}
-	switch status := strings.TrimSpace(string(data)); status {
+	switch status := cmp.Status; status {
 	case "ahead", "identical":
 		return true, nil
 	case "behind", "diverged":
@@ -445,13 +478,13 @@ func (r *repository) preview(ctx context.Context, out io.Writer, c *candidate) e
 	if tag == "" {
 		b.WriteString("Previous    no published stable release\nDownloads   unknown (no stable release baseline)\n")
 	} else {
-		data, err := output(ctx, "gh", "release", "view", "--repo", r.URL, "--json", "assets", "--jq", "[.assets[].name]", "--", tag)
-		if err != nil {
+		var release githubRelease
+		if err := r.gh.getJSON(ctx, r.api()+"/releases/tags/"+url.PathEscape(tag), &release); err != nil {
 			return fmt.Errorf("read assets for %s: %w", tag, err)
 		}
-		var assets []string
-		if err := json.Unmarshal(data, &assets); err != nil {
-			return fmt.Errorf("read asset names: %w", err)
+		assets := make([]string, len(release.Assets))
+		for i := range release.Assets {
+			assets[i] = release.Assets[i].Name
 		}
 		fmt.Fprintf(&b, "Previous    %s (%s)\nCompare     %s/compare/%s...%s\n", tag, baseline, r.URL, url.PathEscape(tag), c.sha)
 		if len(assets) != 0 {
@@ -492,21 +525,19 @@ func (r *repository) preview(ctx context.Context, out io.Writer, c *candidate) e
 
 func (r *repository) start(ctx context.Context, out io.Writer, c *candidate) error {
 	const workflow = "release-start.yml"
-	args := []string{"api", "--hostname", r.host, "--method", "POST",
-		"-H", "X-GitHub-Api-Version: 2026-03-10", r.api() + "/actions/workflows/" + workflow + "/dispatches",
-		"-f", "ref=" + r.DefaultBranchRef.Name, "-f", "inputs[version]=" + c.version, "-f", "inputs[commit]=" + c.sha}
+	req := workflowDispatch{Ref: r.DefaultBranchRef.Name, Inputs: map[string]string{"version": c.version, "commit": c.sha}}
 	if r.releaseBranch != r.DefaultBranchRef.Name {
-		args = append(args, "-f", "inputs[branch]="+r.releaseBranch)
+		req.Inputs["branch"] = r.releaseBranch
 	}
-	data, err := output(ctx, "gh", append(args, "--jq", ".html_url // empty")...)
-	if err != nil {
+	// This API version returns the run created by the dispatch.
+	var run workflowRunRef
+	if err := r.gh.sendJSON(ctx, http.MethodPost, r.api()+"/actions/workflows/"+workflow+"/dispatches", "2026-03-10", req, &run); err != nil {
 		return fmt.Errorf("dispatch %s: %w; check %s/actions before retrying", workflow, err, r.URL)
 	}
-	runURL := strings.TrimSpace(string(data))
-	if runURL == "" {
+	if run.URL == "" {
 		return fmt.Errorf("GitHub returned no workflow run URL; check %s/actions before retrying", r.URL)
 	}
-	_, err = fmt.Fprintln(out, runURL)
+	_, err := fmt.Fprintln(out, run.URL)
 	return err
 }
 
@@ -520,20 +551,26 @@ func (id *repositoryID) api() string {
 	return "repos/" + url.PathEscape(id.owner) + "/" + url.PathEscape(id.name)
 }
 
+// maxReadSize bounds every whole-input read: git output, the local notes file,
+// raw API contents and API error bodies. JSON API responses are streamed into
+// structs that keep only the fields used, so this does not limit them.
 const maxReadSize = 4 << 20
 
-// output bounds memory for API responses, including a mistakenly oversized notes file.
-func output(ctx context.Context, program string, args ...string) ([]byte, error) {
-	return commandOutput(ctx, nil, program, args...)
+// readBounded reads r whole, failing beyond maxReadSize bytes.
+func readBounded(r io.Reader) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(r, maxReadSize+1))
+	if err == nil && len(data) > maxReadSize {
+		err = fmt.Errorf("exceeds %d bytes", maxReadSize)
+	}
+	return data, err
 }
 
-func commandOutput(ctx context.Context, stdin io.Reader, program string, args ...string) ([]byte, error) {
+// git runs git in the checkout. stdin may be nil.
+func git(ctx context.Context, stdin io.Reader, args ...string) ([]byte, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, program, args...) // #nosec G702 -- Callers select git or gh by literal name and pass values as separate arguments.
-	if program == "git" {
-		cmd.Env = gitEnvironment()
-	}
+	cmd := exec.CommandContext(ctx, "git", args...) // #nosec G204 G702 -- Callers pass values as separate arguments.
+	cmd.Env = gitEnvironment()
 	cmd.Stdin = stdin
 	cmd.Stderr = os.Stderr
 	r, err := cmd.StdoutPipe()
@@ -543,15 +580,46 @@ func commandOutput(ctx context.Context, stdin io.Reader, program string, args ..
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
-	data, err := io.ReadAll(io.LimitReader(r, maxReadSize+1))
-	if len(data) > maxReadSize {
-		err = fmt.Errorf("%s output exceeds %d bytes", program, maxReadSize)
-	}
+	data, err := readBounded(r)
 	if err != nil {
+		err = fmt.Errorf("output: %w", err)
 		cancel()
 	}
 	if err = errors.Join(err, cmd.Wait()); err != nil {
-		return nil, fmt.Errorf("%s: %w", program, err)
+		return nil, fmt.Errorf("git: %w", err)
 	}
 	return data, nil
+}
+
+// remoteSchemes lists the Git network transports. file:// and other local or
+// helper transports have no GitHub host.
+var remoteSchemes = []string{"git", "git+ssh", "http", "https", "ssh", "ssh+git"}
+
+// parseOrigin extracts the GitHub host and repository from a network Git
+// remote URL or the scp-like form. As in Git, an origin containing "://" is a
+// URL; the scp-like form applies only otherwise.
+func parseOrigin(origin string) (repositoryID, error) {
+	var host, path string
+	if strings.Contains(origin, "://") {
+		if u, err := url.Parse(origin); err == nil && slices.Contains(remoteSchemes, u.Scheme) {
+			host, path = u.Hostname(), u.Path
+		}
+	} else if at, rest, ok := strings.Cut(origin, ":"); ok && !strings.Contains(at, "/") {
+		_, host, _ = strings.Cut(at, "@")
+		if host == "" {
+			host = at
+		}
+		path = rest
+	}
+	owner, name, _ := strings.Cut(strings.Trim(path, "/"), "/")
+	name = strings.TrimSuffix(name, ".git")
+	host = strings.ToLower(host)
+	// The host selects the token and must name exactly the origin that
+	// receives it: "github.com?x" would select an Enterprise token yet reach
+	// github.com.
+	u, err := url.Parse("https://" + host + "/")
+	if host == "" || err != nil || u.Host != host || owner == "" || name == "" || strings.Contains(name, "/") {
+		return repositoryID{}, fmt.Errorf("origin %q is not a GitHub repository URL", origin)
+	}
+	return repositoryID{host: host, owner: owner, name: name}, nil
 }
