@@ -103,6 +103,129 @@ func TestLoadAssets(t *testing.T) {
 	})
 }
 
+// blockingUploads holds every upload until the test releases it or the request
+// is cancelled. The upload named fail fails at once.
+type blockingUploads struct {
+	fail string
+
+	mu      sync.Mutex
+	started []string
+
+	release chan struct{}
+}
+
+func (b *blockingUploads) RoundTrip(req *http.Request) (*http.Response, error) {
+	if _, err := io.Copy(io.Discard, req.Body); err != nil {
+		return nil, err
+	}
+	name := req.URL.Query().Get("name")
+	b.mu.Lock()
+	b.started = append(b.started, name)
+	b.mu.Unlock()
+	if name == b.fail {
+		return &http.Response{StatusCode: http.StatusInternalServerError, Body: io.NopCloser(strings.NewReader(`{"message":"upload failed"}`)), Request: req}, nil
+	}
+	select {
+	case <-b.release:
+	case <-req.Context().Done():
+		return nil, req.Context().Err()
+	}
+	return &http.Response{StatusCode: http.StatusCreated, Body: io.NopCloser(strings.NewReader("{}")), Request: req}, nil
+}
+
+func (b *blockingUploads) snapshot() []string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return slices.Clone(b.started)
+}
+
+//nolint:paralleltest // The test sets GH_TOKEN and replaces http.DefaultTransport.
+func TestAssetBundle(t *testing.T) {
+	t.Setenv("GH_TOKEN", token)
+	gh, err := newGitHubClient(t.Context(), &repositoryID{host: "github.com", owner: "example", name: "product"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const uploadURL = "https://uploads.github.com/" + api + "/releases/7/assets{?name,label}"
+	// Ten downloads: file-NN.zip holds NN bytes, except that file-01.zip ties
+	// with file-02.zip so the name decides their order.
+	dir := t.TempDir()
+	var manifest strings.Builder
+	var names []string
+	for i := 1; i <= 10; i++ {
+		name := fmt.Sprintf("file-%02d.zip", i)
+		data := strings.Repeat("x", max(i, 2))
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		fmt.Fprintf(&manifest, "%x  %s\n", sha256.Sum256([]byte(data)), name)
+		names = append(names, name)
+	}
+	if err := os.WriteFile(filepath.Join(dir, checksumFile), []byte(manifest.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a, err := loadAssets(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := func(t *testing.T, b *blockingUploads) chan error {
+		prev := http.DefaultTransport
+		http.DefaultTransport = b
+		t.Cleanup(func() { http.DefaultTransport = prev })
+		done := make(chan error, 1)
+		go func() { done <- a.upload(t.Context(), gh, uploadURL, names) }()
+		return done
+	}
+	t.Run("upload", func(t *testing.T) {
+		t.Run("valid", func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				b := &blockingUploads{release: make(chan struct{})}
+				done := start(t, b)
+				synctest.Wait()
+				// The eight largest start together; the two smallest wait for a slot.
+				want := []string{"file-10.zip", "file-09.zip", "file-08.zip", "file-07.zip", "file-06.zip", "file-05.zip", "file-04.zip", "file-03.zip"}
+				if got := b.snapshot(); !slices.Equal(slices.Sorted(slices.Values(got)), slices.Sorted(slices.Values(want))) {
+					t.Fatalf("first batch %q, want %q", got, want)
+				}
+				b.release <- struct{}{}
+				synctest.Wait()
+				if got := b.snapshot(); len(got) != 9 || got[8] != "file-01.zip" {
+					t.Fatalf("after one slot freed: %q", got)
+				}
+				close(b.release)
+				if err := <-done; err != nil {
+					t.Fatal(err)
+				}
+				if got := b.snapshot(); len(got) != 10 || got[9] != "file-02.zip" {
+					t.Fatalf("started %q", got)
+				}
+			})
+		})
+		t.Run("error", func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				// The largest upload fails while the others are in flight; they
+				// still complete and upload waits for them.
+				b := &blockingUploads{fail: "file-10.zip", release: make(chan struct{})}
+				done := start(t, b)
+				synctest.Wait()
+				select {
+				case err := <-done:
+					t.Fatalf("returned before the other uploads finished: %v", err)
+				default:
+				}
+				close(b.release)
+				err := <-done
+				if err == nil || !strings.Contains(err.Error(), "upload file-10.zip") || errors.Is(err, context.Canceled) {
+					t.Fatalf("got %v", err)
+				}
+				if got := b.snapshot(); len(got) != len(names) {
+					t.Fatalf("started %q, want all %d", got, len(names))
+				}
+			})
+		})
+	})
+}
+
 func testPublishAssets(t *testing.T) {
 	const version = "v1.2.0"
 	const runURL = repoURL + "/releases/tag/" + version
@@ -249,128 +372,5 @@ func testPublishAssets(t *testing.T) {
 				}
 			})
 		}
-	})
-}
-
-// blockingUploads holds every upload until the test releases it or the request
-// is cancelled. The upload named fail fails at once.
-type blockingUploads struct {
-	fail string
-
-	mu      sync.Mutex
-	started []string
-
-	release chan struct{}
-}
-
-func (b *blockingUploads) RoundTrip(req *http.Request) (*http.Response, error) {
-	if _, err := io.Copy(io.Discard, req.Body); err != nil {
-		return nil, err
-	}
-	name := req.URL.Query().Get("name")
-	b.mu.Lock()
-	b.started = append(b.started, name)
-	b.mu.Unlock()
-	if name == b.fail {
-		return &http.Response{StatusCode: http.StatusInternalServerError, Body: io.NopCloser(strings.NewReader(`{"message":"upload failed"}`)), Request: req}, nil
-	}
-	select {
-	case <-b.release:
-	case <-req.Context().Done():
-		return nil, req.Context().Err()
-	}
-	return &http.Response{StatusCode: http.StatusCreated, Body: io.NopCloser(strings.NewReader("{}")), Request: req}, nil
-}
-
-func (b *blockingUploads) snapshot() []string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return slices.Clone(b.started)
-}
-
-//nolint:paralleltest // The test sets GH_TOKEN and replaces http.DefaultTransport.
-func TestAssetBundle(t *testing.T) {
-	t.Setenv("GH_TOKEN", token)
-	gh, err := newGitHubClient(t.Context(), &repositoryID{host: "github.com", owner: "example", name: "product"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	const uploadURL = "https://uploads.github.com/" + api + "/releases/7/assets{?name,label}"
-	// Ten downloads: file-NN.zip holds NN bytes, except that file-01.zip ties
-	// with file-02.zip so the name decides their order.
-	dir := t.TempDir()
-	var manifest strings.Builder
-	var names []string
-	for i := 1; i <= 10; i++ {
-		name := fmt.Sprintf("file-%02d.zip", i)
-		data := strings.Repeat("x", max(i, 2))
-		if err := os.WriteFile(filepath.Join(dir, name), []byte(data), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		fmt.Fprintf(&manifest, "%x  %s\n", sha256.Sum256([]byte(data)), name)
-		names = append(names, name)
-	}
-	if err := os.WriteFile(filepath.Join(dir, checksumFile), []byte(manifest.String()), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	a, err := loadAssets(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	start := func(t *testing.T, b *blockingUploads) chan error {
-		prev := http.DefaultTransport
-		http.DefaultTransport = b
-		t.Cleanup(func() { http.DefaultTransport = prev })
-		done := make(chan error, 1)
-		go func() { done <- a.upload(t.Context(), gh, uploadURL, names) }()
-		return done
-	}
-	t.Run("upload", func(t *testing.T) {
-		t.Run("valid", func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				b := &blockingUploads{release: make(chan struct{})}
-				done := start(t, b)
-				synctest.Wait()
-				// The eight largest start together; the two smallest wait for a slot.
-				want := []string{"file-10.zip", "file-09.zip", "file-08.zip", "file-07.zip", "file-06.zip", "file-05.zip", "file-04.zip", "file-03.zip"}
-				if got := b.snapshot(); !slices.Equal(slices.Sorted(slices.Values(got)), slices.Sorted(slices.Values(want))) {
-					t.Fatalf("first batch %q, want %q", got, want)
-				}
-				b.release <- struct{}{}
-				synctest.Wait()
-				if got := b.snapshot(); len(got) != 9 || got[8] != "file-01.zip" {
-					t.Fatalf("after one slot freed: %q", got)
-				}
-				close(b.release)
-				if err := <-done; err != nil {
-					t.Fatal(err)
-				}
-				if got := b.snapshot(); len(got) != 10 || got[9] != "file-02.zip" {
-					t.Fatalf("started %q", got)
-				}
-			})
-		})
-		t.Run("error", func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				// The largest upload fails while the others are in flight; they
-				// still complete and upload waits for them.
-				b := &blockingUploads{fail: "file-10.zip", release: make(chan struct{})}
-				done := start(t, b)
-				synctest.Wait()
-				select {
-				case err := <-done:
-					t.Fatalf("returned before the other uploads finished: %v", err)
-				default:
-				}
-				close(b.release)
-				err := <-done
-				if err == nil || !strings.Contains(err.Error(), "upload file-10.zip") || errors.Is(err, context.Canceled) {
-					t.Fatalf("got %v", err)
-				}
-				if got := b.snapshot(); len(got) != len(names) {
-					t.Fatalf("started %q, want all %d", got, len(names))
-				}
-			})
-		})
 	})
 }

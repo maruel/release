@@ -31,8 +31,9 @@ var fullSHA = regexp.MustCompile("^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$")
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	if err := run(ctx, os.Args[1:], os.Stdout, os.Stderr); err != nil {
+	err := run(ctx, os.Args[1:], os.Stdout, os.Stderr)
+	stop()
+	if err != nil {
 		fmt.Fprintln(os.Stderr, "release:", err)
 		os.Exit(1)
 	}
@@ -584,7 +585,7 @@ func readBounded(r io.Reader) ([]byte, error) {
 func git(ctx context.Context, stdin io.Reader, args ...string) ([]byte, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "git", args...) // #nosec G204 G702 -- Callers pass values as separate arguments.
+	cmd := exec.CommandContext(ctx, "git", args...) // #nosec G702 -- Callers pass values as separate arguments.
 	cmd.Env = gitEnvironment()
 	cmd.Stdin = stdin
 	var stderr cappedBuffer

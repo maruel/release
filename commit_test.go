@@ -162,6 +162,30 @@ func TestGitRepository(t *testing.T) {
 	}
 }
 
+func TestCommitterTime(t *testing.T) {
+	t.Parallel()
+
+	const head = "tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\nauthor A <a@example.com> 1 +0000\n"
+	t.Run("valid", func(t *testing.T) {
+		t.Parallel()
+
+		// A signature header follows the committer, and the message repeats the prefix.
+		raw := head + "committer C <c@example.com> 1700000000 -0700\ngpgsig -----BEGIN-----\n x\n\ncommitter X <x> 1 +0000\n"
+		if got, err := committerTime([]byte(raw)); err != nil || got != "1700000000" {
+			t.Fatalf("got %q, %v", got, err)
+		}
+	})
+	t.Run("error", func(t *testing.T) {
+		t.Parallel()
+
+		for _, raw := range []string{head + "\ncommitter C <c> 1 +0000\n", head + "committer C <c> soon +0000\n", head + "committer C <c> 1\n"} {
+			if got, err := committerTime([]byte(raw)); err == nil {
+				t.Fatalf("%q: got %q", raw, got)
+			}
+		}
+	})
+}
+
 // commitGit runs a fixture git command. Automatic maintenance is off: each run
 // costs a process, which is slow on macOS.
 func commitGit(t *testing.T, dir string, args ...string) string {
@@ -187,28 +211,4 @@ func disableMaintenance(t *testing.T, gitDir string) {
 	if err := errors.Join(err, f.Close()); err != nil {
 		t.Fatal(err)
 	}
-}
-
-func TestCommitterTime(t *testing.T) {
-	t.Parallel()
-
-	const head = "tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\nauthor A <a@example.com> 1 +0000\n"
-	t.Run("valid", func(t *testing.T) {
-		t.Parallel()
-
-		// A signature header follows the committer, and the message repeats the prefix.
-		raw := head + "committer C <c@example.com> 1700000000 -0700\ngpgsig -----BEGIN-----\n x\n\ncommitter X <x> 1 +0000\n"
-		if got, err := committerTime([]byte(raw)); err != nil || got != "1700000000" {
-			t.Fatalf("got %q, %v", got, err)
-		}
-	})
-	t.Run("error", func(t *testing.T) {
-		t.Parallel()
-
-		for _, raw := range []string{head + "\ncommitter C <c> 1 +0000\n", head + "committer C <c> soon +0000\n", head + "committer C <c> 1\n"} {
-			if got, err := committerTime([]byte(raw)); err == nil {
-				t.Fatalf("%q: got %q", raw, got)
-			}
-		}
-	})
 }

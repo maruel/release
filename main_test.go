@@ -124,106 +124,6 @@ func (f *fakeGitHub) match(req *http.Request, payload []byte) error {
 	return nil
 }
 
-func graphqlData(repository string) string {
-	return `{"data":{"repository":` + repository + `}}`
-}
-
-func repoStep(latest string) apiStep {
-	return apiStep{Path: "graphql", Vars: map[string]string{"owner": "example", "name": "product"},
-		Output: graphqlData(`{"url":"` + repoURL + `","defaultBranchRef":{"name":"trunk"},"latestRelease":` + latest + `}`)}
-}
-
-// recentRunsStep answers the unfiltered run listing of workflow with runs, newest first.
-func recentRunsStep(workflow string, runs ...string) apiStep {
-	return apiStep{Path: api + "/actions/workflows/" + workflow + "/runs?per_page=100", Output: `{"workflow_runs":[` + strings.Join(runs, ",") + "]}"}
-}
-
-// pushRunsStep answers the filtered push run listing of workflow for sha on branch.
-func pushRunsStep(workflow, branch, sha string, runs ...string) apiStep {
-	query := "event=push&branch=" + url.QueryEscape(branch) + "&head_sha=" + sha + "&per_page=100"
-	return apiStep{Path: api + "/actions/workflows/" + workflow + "/runs?" + query, Output: `{"workflow_runs":[` + strings.Join(runs, ",") + "]}"}
-}
-
-// workflowRun is one run as the listing reports it.
-func workflowRun(event, branch, sha, status, conclusion string) string {
-	return fmt.Sprintf(`{"event":%q,"head_branch":%q,"head_sha":%q,"status":%q,"conclusion":%q,"html_url":"https://github.com/example/product/actions/runs/3"}`, event, branch, sha, status, conclusion)
-}
-
-func tipStep(sha string) apiStep {
-	return apiStep{Path: api + "/commits/refs%2Fheads%2Ftrunk", Output: `{"sha":"` + sha + `"}`}
-}
-
-// versionStep answers the release and tag lookup with found, where a zero ID
-// or empty Kind means GitHub has no such release or tag.
-func versionStep(version string, found releaseLookup) apiStep {
-	release, ref := "null", "null"
-	if found.ID != 0 {
-		release = fmt.Sprintf(`{"databaseId":%d}`, found.ID)
-	}
-	if found.Kind != "" {
-		ref = fmt.Sprintf(`{"target":{"__typename":%q,"oid":%q}}`, found.Kind, found.OID)
-	}
-	return apiStep{Path: "graphql", Vars: map[string]string{"owner": "example", "name": "product", "version": version, "ref": "refs/tags/" + version},
-		Output: graphqlData(`{"release":` + release + `,"ref":` + ref + `}`)}
-}
-
-func releasesStep(tags ...string) apiStep {
-	items := make([]string, len(tags))
-	for i, tag := range tags {
-		items[i] = fmt.Sprintf(`{"tag_name":%q,"draft":false}`, tag)
-	}
-	return apiStep{Path: api + "/releases?per_page=100", Output: "[" + strings.Join(items, ",") + "]"}
-}
-
-// tagsStep lists tags over two pages to follow the Link header.
-func tagsStep(tags ...string) []apiStep {
-	page := func(tags []string) string {
-		items := make([]string, len(tags))
-		for i, tag := range tags {
-			items[i] = fmt.Sprintf(`{"name":%q}`, tag)
-		}
-		return "[" + strings.Join(items, ",") + "]"
-	}
-	const next = "https://api.github.com/repositories/1/tags?per_page=100&page=2"
-	n := len(tags) / 2
-	return []apiStep{
-		{Path: api + "/tags?per_page=100", Output: page(tags[:n]), Link: `<` + next + `>; rel="next", <` + next + `>; rel="last"`},
-		{Path: next, Output: page(tags[n:])},
-	}
-}
-
-func compareStep(tag, sha, status string) apiStep {
-	return apiStep{Path: api + "/compare/" + tag + "..." + sha + "?per_page=1", Output: `{"status":"` + status + `"}`}
-}
-
-func notesStep(sha, content string) apiStep {
-	return apiStep{Path: api + "/contents/RELEASE_NOTES.md?ref=" + sha, Output: content}
-}
-
-// assetsStep answers the previous release's downloads.
-func assetsStep(tag string) apiStep {
-	return apiStep{Path: api + "/releases/tags/" + tag, Output: `{"assets":[]}`}
-}
-
-// serveGitHub replaces http.DefaultTransport with a fakeGitHub for the test.
-func serveGitHub(t *testing.T, steps ...apiStep) *fakeGitHub {
-	f := &fakeGitHub{t: t, steps: slices.Clone(steps)}
-	prev := http.DefaultTransport
-	http.DefaultTransport = f
-	t.Cleanup(func() { http.DefaultTransport = prev })
-	return f
-}
-
-func runWithAPI(t *testing.T, args []string, steps ...apiStep) (string, error) {
-	f := serveGitHub(t, steps...)
-	var out bytes.Buffer
-	err := run(t.Context(), args, &out, io.Discard)
-	if len(f.steps) != 0 {
-		t.Fatalf("unconsumed requests %+v; command returned %v", f.steps, err)
-	}
-	return out.String(), err
-}
-
 //nolint:paralleltest // Subtests share the process working directory, environment and HTTP transport.
 func TestRun(t *testing.T) {
 	t.Run("check working copy offline", func(t *testing.T) {
@@ -629,4 +529,104 @@ func TestParseOrigin(t *testing.T) {
 			}
 		}
 	})
+}
+
+func graphqlData(repository string) string {
+	return `{"data":{"repository":` + repository + `}}`
+}
+
+func repoStep(latest string) apiStep {
+	return apiStep{Path: "graphql", Vars: map[string]string{"owner": "example", "name": "product"},
+		Output: graphqlData(`{"url":"` + repoURL + `","defaultBranchRef":{"name":"trunk"},"latestRelease":` + latest + `}`)}
+}
+
+// recentRunsStep answers the unfiltered run listing of workflow with runs, newest first.
+func recentRunsStep(workflow string, runs ...string) apiStep {
+	return apiStep{Path: api + "/actions/workflows/" + workflow + "/runs?per_page=100", Output: `{"workflow_runs":[` + strings.Join(runs, ",") + "]}"}
+}
+
+// pushRunsStep answers the filtered push run listing of workflow for sha on branch.
+func pushRunsStep(workflow, branch, sha string, runs ...string) apiStep {
+	query := "event=push&branch=" + url.QueryEscape(branch) + "&head_sha=" + sha + "&per_page=100"
+	return apiStep{Path: api + "/actions/workflows/" + workflow + "/runs?" + query, Output: `{"workflow_runs":[` + strings.Join(runs, ",") + "]}"}
+}
+
+// workflowRun is one run as the listing reports it.
+func workflowRun(event, branch, sha, status, conclusion string) string {
+	return fmt.Sprintf(`{"event":%q,"head_branch":%q,"head_sha":%q,"status":%q,"conclusion":%q,"html_url":"https://github.com/example/product/actions/runs/3"}`, event, branch, sha, status, conclusion)
+}
+
+func tipStep(sha string) apiStep {
+	return apiStep{Path: api + "/commits/refs%2Fheads%2Ftrunk", Output: `{"sha":"` + sha + `"}`}
+}
+
+// versionStep answers the release and tag lookup with found, where a zero ID
+// or empty Kind means GitHub has no such release or tag.
+func versionStep(version string, found releaseLookup) apiStep {
+	release, ref := "null", "null"
+	if found.ID != 0 {
+		release = fmt.Sprintf(`{"databaseId":%d}`, found.ID)
+	}
+	if found.Kind != "" {
+		ref = fmt.Sprintf(`{"target":{"__typename":%q,"oid":%q}}`, found.Kind, found.OID)
+	}
+	return apiStep{Path: "graphql", Vars: map[string]string{"owner": "example", "name": "product", "version": version, "ref": "refs/tags/" + version},
+		Output: graphqlData(`{"release":` + release + `,"ref":` + ref + `}`)}
+}
+
+func releasesStep(tags ...string) apiStep {
+	items := make([]string, len(tags))
+	for i, tag := range tags {
+		items[i] = fmt.Sprintf(`{"tag_name":%q,"draft":false}`, tag)
+	}
+	return apiStep{Path: api + "/releases?per_page=100", Output: "[" + strings.Join(items, ",") + "]"}
+}
+
+// tagsStep lists tags over two pages to follow the Link header.
+func tagsStep(tags ...string) []apiStep {
+	page := func(tags []string) string {
+		items := make([]string, len(tags))
+		for i, tag := range tags {
+			items[i] = fmt.Sprintf(`{"name":%q}`, tag)
+		}
+		return "[" + strings.Join(items, ",") + "]"
+	}
+	const next = "https://api.github.com/repositories/1/tags?per_page=100&page=2"
+	n := len(tags) / 2
+	return []apiStep{
+		{Path: api + "/tags?per_page=100", Output: page(tags[:n]), Link: `<` + next + `>; rel="next", <` + next + `>; rel="last"`},
+		{Path: next, Output: page(tags[n:])},
+	}
+}
+
+func compareStep(tag, sha, status string) apiStep {
+	return apiStep{Path: api + "/compare/" + tag + "..." + sha + "?per_page=1", Output: `{"status":"` + status + `"}`}
+}
+
+func notesStep(sha, content string) apiStep {
+	return apiStep{Path: api + "/contents/RELEASE_NOTES.md?ref=" + sha, Output: content}
+}
+
+// assetsStep answers the previous release's downloads.
+func assetsStep(tag string) apiStep {
+	return apiStep{Path: api + "/releases/tags/" + tag, Output: `{"assets":[]}`}
+}
+
+// serveGitHub replaces http.DefaultTransport with a fakeGitHub for the test.
+func serveGitHub(t *testing.T, steps ...apiStep) *fakeGitHub {
+	f := &fakeGitHub{t: t, steps: slices.Clone(steps)}
+	prev := http.DefaultTransport
+	http.DefaultTransport = f
+	t.Cleanup(func() { http.DefaultTransport = prev })
+	return f
+}
+
+func runWithAPI(t *testing.T, args []string, steps ...apiStep) (string, error) {
+	f := serveGitHub(t, steps...)
+	var out bytes.Buffer
+	err := run(t.Context(), args, &out, io.Discard)
+	if len(f.steps) != 0 {
+		t.Fatalf("unconsumed requests %+v; command returned %v", f.steps, err)
+	}
+	return out.String(), err
 }

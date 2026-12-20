@@ -268,13 +268,13 @@ func githubToken(ctx context.Context, host string, vars []string) string {
 		}
 	}
 	// gh prints expiry warnings to stderr; a missing gh or login falls through.
-	if data, err := exec.CommandContext(ctx, "gh", "auth", "token", "--hostname", host).Output(); err == nil { // #nosec G204 -- The host comes from the origin URL and is a separate argument.
+	if data, err := exec.CommandContext(ctx, "gh", "auth", "token", "--hostname", host).Output(); err == nil {
 		if v := strings.TrimSpace(string(data)); v != "" {
 			return v
 		}
 	}
 	// Keep the user's credential helpers, unlike gitEnvironment, but never prompt.
-	cmd := exec.CommandContext(ctx, "git", "-c", "credential.interactive=false", "credential", "fill") // #nosec G204 -- Fixed arguments.
+	cmd := exec.CommandContext(ctx, "git", "-c", "credential.interactive=false", "credential", "fill")
 	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_ASKPASS=", "SSH_ASKPASS=")
 	cmd.Stdin = strings.NewReader("protocol=https\nhost=" + host + "\n\n")
 	data, err := cmd.Output()
