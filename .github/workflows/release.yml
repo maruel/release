@@ -40,7 +40,7 @@ on:
         # becomes script text.
         description: >-
           Command run from the trusted checkout as `<package> VERSION RELEASE_SHA OUTPUT_DIR`; it
-          creates OUTPUT_DIR with the downloads and their checksums.txt. Empty publishes the module only.
+          creates OUTPUT_DIR with the downloads and their checksums.txt. Empty releases without downloads.
         type: string
         default: ''
       apt-packages:

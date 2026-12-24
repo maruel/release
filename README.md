@@ -170,9 +170,7 @@ jobs:
     with:
       repository: owner/product
       require-ci: ci.yml
-      # Omit both lines to publish only the module. The package command
-      # puts versioned tools such as /usr/lib/llvm-18/bin on its own PATH.
-      apt-packages: llvm-18
+      # Omit to release without downloads.
       package: scripts/package_release.sh
 ```
 
@@ -203,7 +201,8 @@ then runs the command from the default-branch checkout as
 `<package> VERSION RELEASE_SHA OUTPUT_DIR`. The command is split on
 whitespace and runs without a shell, for example
 `uv run --locked python scripts/package_release.py`. `apt-packages` and
-`setup-uv` install what it needs first.
+`setup-uv` install what it needs first. `apt-packages` runs `apt-get update`,
+which is slow on hosted runners; prefer tools the runner image already has.
 
 `RELEASE_SHA` is the cleanup commit, available locally, including to a
 local packaging clone. Tag it privately and stamp the binaries before
