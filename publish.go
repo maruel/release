@@ -427,10 +427,27 @@ type githubRelease struct {
 	UploadURL  string        `json:"upload_url"`
 }
 
-// releaseTag is the part of a listed release that selects published tags.
-type releaseTag struct {
-	Tag   string `json:"tag_name"`
-	Draft bool   `json:"draft"`
+type releasesQuery struct {
+	Repository *releasesRepository `json:"repository"`
+}
+
+type releasesRepository struct {
+	Releases releaseConnection `json:"releases"`
+}
+
+type releaseConnection struct {
+	PageInfo graphqlPageInfo `json:"pageInfo"`
+	Nodes    []releaseNode   `json:"nodes"`
+}
+
+type graphqlPageInfo struct {
+	HasNextPage bool   `json:"hasNextPage"`
+	EndCursor   string `json:"endCursor"`
+}
+
+type releaseNode struct {
+	TagName string `json:"tagName"`
+	IsDraft bool   `json:"isDraft"`
 }
 
 type githubCommit struct {

@@ -446,7 +446,9 @@ Start command
 			const tag = "v0.3.0"
 			queue := strings.Repeat("- Update the installation guide.\n", 8)
 			steps := []apiStep{repoStep(`{"tagName":"v0.3.0"}`), tipStep(historySHA), free, notesStep(historySHA, "# Pending release notes\n\n"+body+"\n\n## Documentation updates\n"+queue),
-				releasesStep("v2.0.0", tag, "v0.2.0", "v0.10.0", "nightly"),
+				// A draft never becomes the changelog base, on any page.
+				releasesPage("", "page2", releaseNode{TagName: "v2.0.0"}, releaseNode{TagName: "v0.4.0", IsDraft: true}, releaseNode{TagName: "v0.2.0"}),
+				releasesPage("page2", "", releaseNode{TagName: tag}, releaseNode{TagName: "v0.10.0"}, releaseNode{TagName: "nightly"}),
 				compareStep("v0.10.0", historySHA, "diverged"), compareStep(tag, historySHA, "ahead"),
 				caller, passed, assetsStep(tag)}
 			got, err := runWithAPI(t, []string{"preview", version}, steps...)
@@ -729,12 +731,27 @@ func versionStep(version string, found releaseLookup) apiStep {
 		Output: graphqlData(`{"release":` + release + `,"ref":` + ref + `}`)}
 }
 
+// releasesStep answers the release listing with one page of published releases.
 func releasesStep(tags ...string) apiStep {
-	items := make([]string, len(tags))
+	nodes := make([]releaseNode, len(tags))
 	for i, tag := range tags {
-		items[i] = fmt.Sprintf(`{"tag_name":%q,"draft":false}`, tag)
+		nodes[i] = releaseNode{TagName: tag}
 	}
-	return apiStep{Path: api + "/releases?per_page=100", Output: "[" + strings.Join(items, ",") + "]"}
+	return releasesPage("", "", nodes...)
+}
+
+// releasesPage answers the release listing page that starts after the cursor
+// after; a non-empty next links the following page.
+func releasesPage(after, next string, nodes ...releaseNode) apiStep {
+	vars := map[string]string{"owner": "example", "name": "product"}
+	if after != "" {
+		vars["after"] = after
+	}
+	items := make([]string, len(nodes))
+	for i, n := range nodes {
+		items[i] = fmt.Sprintf(`{"tagName":%q,"isDraft":%t}`, n.TagName, n.IsDraft)
+	}
+	return apiStep{Path: "graphql", Vars: vars, Output: graphqlData(fmt.Sprintf(`{"releases":{"pageInfo":{"hasNextPage":%t,"endCursor":%q},"nodes":[%s]}}`, next != "", next, strings.Join(items, ",")))}
 }
 
 // tagsStep lists tags over two pages to follow the Link header.

@@ -319,6 +319,44 @@ func (r *repository) lookupVersion(ctx context.Context, version string) (*releas
 	return found, nil
 }
 
+// publishedTags returns the tags of every non-draft release.
+//
+// GraphQL returns only the two fields read; the REST listing also carries
+// every release body and asset list, which made it about 300 times larger on
+// repositories with long release notes. Like REST, GraphQL lists drafts only
+// to users with push access.
+func (r *repository) publishedTags(ctx context.Context) ([]string, error) {
+	const query = `query($owner: String!, $name: String!, $after: String) {
+	  repository(owner: $owner, name: $name) {
+	    releases(first: 100, after: $after) {
+	      pageInfo { hasNextPage endCursor }
+	      nodes { tagName isDraft }
+	    }
+	  }
+	}`
+	var tags []string
+	vars := map[string]string{"owner": r.owner, "name": r.name}
+	for {
+		var data releasesQuery
+		if err := r.gh.query(ctx, query, vars, &data); err != nil {
+			return nil, err
+		}
+		if data.Repository == nil {
+			return nil, errors.New("repository unavailable")
+		}
+		page := &data.Repository.Releases
+		for _, n := range page.Nodes {
+			if !n.IsDraft {
+				tags = append(tags, n.TagName)
+			}
+		}
+		if !page.PageInfo.HasNextPage {
+			return tags, nil
+		}
+		vars["after"] = page.PageInfo.EndCursor
+	}
+}
+
 func (r *repository) checkVersionFree(ctx context.Context, version string) error {
 	found, err := r.lookupVersion(ctx, version)
 	if err != nil {
@@ -387,15 +425,9 @@ func (r *repository) candidate(ctx context.Context, version, sha string) (*candi
 // checkReleaseHistory validates the proposed version and selects the changelog base.
 // Later releases on top of the cleanup commit cannot become the base on a retry.
 func (r *repository) checkReleaseHistory(ctx context.Context, c *candidate) error {
-	releases, err := r.gh.getPages[releaseTag](ctx, r.api()+"/releases?per_page=100")
+	tags, err := r.publishedTags(ctx)
 	if err != nil {
 		return fmt.Errorf("list published releases: %w", err)
-	}
-	var tags []string
-	for i := range releases {
-		if !releases[i].Draft {
-			tags = append(tags, releases[i].Tag)
-		}
 	}
 	semver.Sort(tags)
 	backport := r.isBackport(c.version)
