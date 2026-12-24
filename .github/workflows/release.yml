@@ -43,14 +43,6 @@ on:
           creates OUTPUT_DIR with the downloads and their checksums.txt. Empty releases without downloads.
         type: string
         default: ''
-      apt-packages:
-        description: Whitespace-separated Ubuntu packages the package command needs
-        type: string
-        default: ''
-      setup-uv:
-        description: Install uv for the package command
-        type: boolean
-        default: false
 
 env:
   VERSION: ${{ github.event.inputs.version }}
@@ -118,18 +110,14 @@ jobs:
           release_sha=$("$RUNNER_TEMP/bin/release" prepare "$VERSION" --branch "$RELEASE_BRANCH" --commit "$COMMIT" \
             --require-ci "$REQUIRE_CI" --allow-cancelled="$ALLOW_CANCELLED")
           echo "release_sha=$release_sha" >> "$GITHUB_OUTPUT"
-      - name: Install the packaging dependencies
-        if: inputs.apt-packages != ''
-        env:
-          APT_PACKAGES: ${{ inputs.apt-packages }}
-        run: |
-          read -ra packages <<<"$APT_PACKAGES"
-          sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends -- "${packages[@]}"
-      - if: inputs.setup-uv
-        uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
-        with:
-          enable-cache: false
+      # A product that needs tools beyond the runner image provides this
+      # composite action. uses: cannot take an expression, so the hook is a
+      # fixed path; ./ resolves against the workspace, which holds the
+      # product's checkout, not this repository. It runs with the job's
+      # read-only token, like the package command.
+      - name: Run the product's release setup
+        if: hashFiles('.github/actions/release-setup/action.yml') != ''
+        uses: ./.github/actions/release-setup
       - name: Build the downloads and their checksums
         env:
           PACKAGE: ${{ inputs.package }}

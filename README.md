@@ -200,9 +200,20 @@ Set `package` to publish downloads. The read-only build job runs `prepare`,
 then runs the command from the default-branch checkout as
 `<package> VERSION RELEASE_SHA OUTPUT_DIR`. The command is split on
 whitespace and runs without a shell, for example
-`uv run --locked python scripts/package_release.py`. `apt-packages` and
-`setup-uv` install what it needs first. `apt-packages` runs `apt-get update`,
-which is slow on hosted runners; prefer tools the runner image already has.
+`scripts/package_release.py`. Prefer tools the runner image already has. When
+the command needs more, add a composite action at
+`.github/actions/release-setup/action.yml`; the build job runs it first, from
+the same checkout and with the same read-only token:
+
+```yaml
+name: Release setup
+runs:
+  using: composite
+  steps:
+    - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+      with:
+        enable-cache: false
+```
 
 `RELEASE_SHA` is the cleanup commit, available locally, including to a
 local packaging clone. Tag it privately and stamp the binaries before
