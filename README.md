@@ -92,7 +92,7 @@ release preview v1.2.4 --branch fix-timeout
 ```
 
 Any pushed branch name works. Its push must run the CI workflow named by
-`--require-ci` in the default branch's release workflow. When branching from
+`require-ci` in the default branch's release workflow. When branching from
 an old tag, bring over any CI rename or required checks before pushing the
 candidate. Keep the branch until publication finishes.
 An older version requires an explicitly selected non-default branch. Its
@@ -126,27 +126,63 @@ To check release readiness on its own, run `release check-ci vX.Y.Z --commit
 <SHA> --require-ci <workflow>`. Pass the same `--branch` when checking a fix.
 It verifies the selected tip, notes, module path and CI without creating the local Git objects used for packaging.
 
-## Adopt the module workflow
+## Adopt the release workflow
 
-Use [this repository’s workflow](.github/workflows/release-start.yml) as an example.
-Run the tool from the trusted workflow checkout. Grant the publishing job
-`actions: read` and `contents: write` and allow its identity to update the
-selected branch. Set `GH_TOKEN` for the tool and provide the product’s push
-CI workflow filename.
+Call [the shared workflow](.github/workflows/release.yml) from
+`.github/workflows/release-start.yml` on the default branch. Pin it to a
+release tag or a full commit SHA; that commit also selects the tool version
+that runs in CI. The caller declares the dispatch inputs and grants the
+permission ceiling. The shared workflow reads the inputs, refuses forks and
+non-default-branch runs, and passes `--allow-cancelled` through.
 
-Add the optional string dispatch input `branch`
-and set `RELEASE_BRANCH` to `${{ inputs.branch || github.event.repository.default_branch }}`.
-Add the boolean dispatch input `allow-cancelled` with `default: false` and pass
-`--allow-cancelled="$ALLOW_CANCELLED"` to every `prepare` and `publish-*` call,
-with `ALLOW_CANCELLED` set to `${{ inputs.allow-cancelled }}`. Without the input,
-`release start --allow-cancelled` fails to dispatch.
-The required CI workflow must run on pushes to that branch. Keep the release
-workflow, publisher and any steps with signing credentials on the trusted
-default-branch checkout.
-
-```sh
-release publish-module "$VERSION" --branch "$RELEASE_BRANCH" --commit "$COMMIT" --require-ci ci.yml
+```yaml
+name: Release
+run-name: Release ${{ inputs.version }} at ${{ inputs.commit }}
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version tag selected by release preview
+        required: true
+        type: string
+      commit:
+        description: Full tip SHA of the selected branch from release preview
+        required: true
+        type: string
+      allow-cancelled:
+        description: Accept push CI whose unsuccessful jobs were all cancelled
+        type: boolean
+        default: false
+      branch:
+        description: Pushed branch selected by release preview (defaults to the repository default branch)
+        type: string
+concurrency:
+  group: release-start-${{ inputs.version }}
+  cancel-in-progress: false
+permissions:
+  contents: read
+jobs:
+  release:
+    permissions:
+      actions: read
+      contents: write
+    uses: maruel/release/.github/workflows/release.yml@vX.Y.Z
+    with:
+      repository: owner/product
+      require-ci: ci.yml
+      # Omit both lines to publish only the module. The package command
+      # puts versioned tools such as /usr/lib/llvm-18/bin on its own PATH.
+      apt-packages: llvm-18
+      package: scripts/package_release.sh
 ```
+
+Preview and start read this file from the default branch. Preview prints its
+`require-ci` workflow and the state of the candidate's push run without
+waiting for it. When the run failed only through cancelled jobs, preview lists
+them and adds `--allow-cancelled` to the start command. Start refuses to dispatch when the file lacks an input
+it would send: `branch` for a non-default branch, `allow-cancelled` with
+`--allow-cancelled`. The `require-ci` workflow must run on pushes to every
+branch you release from. Allow the workflow identity to update that branch.
 
 The tool checks the root module path and allows a minute for the selected branch’s
 push CI run to appear on the reviewed commit. Once visible, the run has up to an
@@ -162,43 +198,37 @@ git show 'vX.Y.Z^:RELEASE_NOTES.md'
 
 ## Publish binary downloads
 
-In the read-only build job, run `prepare` from the product checkout with
-`GH_TOKEN` available. It validates the notes and push CI and prints the
-cleanup commit SHA. The commit is available locally, including to a local
-packaging clone. Pass that SHA to the product’s build recipe so it can tag
-the child privately and stamp the binaries before signing.
+Set `package` to publish downloads. The read-only build job runs `prepare`,
+then runs the command from the default-branch checkout as
+`<package> VERSION RELEASE_SHA OUTPUT_DIR`. The command is split on
+whitespace and runs without a shell, for example
+`uv run --locked python scripts/package_release.py`. `apt-packages` and
+`setup-uv` install what it needs first.
 
-```sh
-release_sha=$(go tool release prepare "$VERSION" --branch "$RELEASE_BRANCH" --commit "$COMMIT" --require-ci ci.yml)
-scripts/package_release.sh "$VERSION" "$release_sha" "$RUNNER_TEMP/archives"
-echo "release_sha=$release_sha" >> "$GITHUB_OUTPUT"
-```
+`RELEASE_SHA` is the cleanup commit, available locally, including to a
+local packaging clone. Tag it privately and stamp the binaries before
+signing. Create `OUTPUT_DIR` as a flat directory with all signed and unsigned
+downloads and a `checksums.txt` in `sha256sum` format that lists each of them.
+List the expected names explicitly so that a missing download fails the
+build. Use portable basenames with ASCII letters, digits, underscores,
+hyphens and single dots between components.
 
-Keep the build job output and resulting artifacts for the publish job. Pass
-the **same build SHA** as `RELEASE_SHA`. Stage all signed and unsigned downloads
-in a flat directory alongside a `checksums.txt` in `sha256sum` format. Use
-portable basenames with ASCII letters, digits, underscores, hyphens and
-single dots between components.
-
-```sh
-go tool release publish-assets "$VERSION" --branch "$RELEASE_BRANCH" --commit "$COMMIT" \
-  --release-commit "$RELEASE_SHA" --require-ci ci.yml --assets dist
-```
-
-The publisher reconstructs the child, checks it against the SHA supplied by
-the build, validates the local assets and rechecks the parent's CI. It then
+The publish job reconstructs the child, checks it against the SHA supplied by
+the build, validates the staged assets and rechecks the parent's CI. It then
 pushes the cleanup commit, stages the checksum list and downloads in a draft,
 and verifies GitHub’s file names, sizes and SHA-256 digests before publishing
 the release and tag. A build or signing failure leaves the remote untouched.
 
 If the branch moves before the cleanup push, preview its new tip and start
 again. If publication fails **after** that push, rerun the failed publish job
-in the same Actions run. It uses the original parent, child and staged bytes,
-even if new changes have since landed on top of the cleanup. Conflicting
-drafts, tags or uploaded assets require maintainer intervention.
+in the same Actions run within a day, while the build artifact remains. It
+uses the original parent, child and staged bytes, even if new changes have
+since landed on top of the cleanup. Conflicting drafts, tags or uploaded
+assets require maintainer intervention.
 
 ## Releasing this CLI
 
 Record user-visible changes in `RELEASE_NOTES.md`. Preview the chosen version
-and run the printed start command. The workflow uses this checkout’s publisher
-to create and publish the cleanup commit.
+and run the printed start command. The release workflow calls the shared
+workflow by local path, so CI builds the publisher from the dispatched
+default-branch commit.

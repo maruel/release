@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"iter"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -79,22 +81,47 @@ func (c *githubClient) getRaw(ctx context.Context, path string) ([]byte, error) 
 	return data, nil
 }
 
-// getPages decodes every page of a listing, following Link rel="next".
+// errPageLimit reports a listing with more pages than its caller reads.
+var errPageLimit = errors.New("listing exceeds the page limit")
+
+// getPages decodes every page of a listing of T.
 func (c *githubClient) getPages[T any](ctx context.Context, path string) ([]T, error) {
 	var all []T
-	for path != "" {
-		resp, err := c.get(ctx, path, "")
+	for page, err := range c.pages[[]T](ctx, path, math.MaxInt) {
 		if err != nil {
-			return nil, err
-		}
-		path = nextPage(resp.Header.Get("Link"))
-		var page []T
-		if err := decode(resp, &page); err != nil {
 			return nil, err
 		}
 		all = append(all, page...)
 	}
 	return all, nil
+}
+
+// pages decodes each page of a listing into P, following Link rel="next",
+// and requests no further page once the consumer stops. After maxPages pages,
+// it yields [errPageLimit] when GitHub links another page.
+func (c *githubClient) pages[P any](ctx context.Context, path string, maxPages int) iter.Seq2[P, error] {
+	return func(yield func(P, error) bool) {
+		for n, next := 0, path; next != ""; n++ {
+			var page P
+			if n == maxPages {
+				yield(page, errPageLimit)
+				return
+			}
+			resp, err := c.get(ctx, next, "")
+			if err != nil {
+				yield(page, err)
+				return
+			}
+			next = nextPage(resp.Header.Get("Link"))
+			if err := decode(resp, &page); err != nil {
+				yield(page, err)
+				return
+			}
+			if !yield(page, nil) {
+				return
+			}
+		}
+	}
 }
 
 // sendJSON encodes in as the request body and decodes the response into out

@@ -20,6 +20,7 @@ import (
 	"strings"
 	"syscall"
 
+	"go.yaml.in/yaml/v4"
 	"golang.org/x/mod/modfile"
 	"golang.org/x/mod/semver"
 )
@@ -195,7 +196,7 @@ func run(ctx context.Context, args []string, out, progress io.Writer) error {
 	case "start":
 		return repo.start(ctx, out, c, allowCancelled)
 	case "publish-module", "publish-assets", "check-ci", "prepare":
-		p := publisher{repo: repo, candidate: c, progress: progress, workflow: workflow, allowCancelled: allowCancelled}
+		p := publisher{candidate: c, repo: repo, workflow: workflow, progress: progress, allowCancelled: allowCancelled}
 		if !publishing {
 			if err := p.requireCI(ctx); err != nil || action == "check-ci" {
 				return err
@@ -482,6 +483,17 @@ func (r *repository) preview(ctx context.Context, out io.Writer, c *candidate) e
 	} else if r.LatestRelease != nil {
 		tag = r.LatestRelease.TagName
 	}
+	w, err := r.releaseWorkflow(ctx)
+	if err != nil {
+		return err
+	}
+	var allowCancelled bool
+	if ci := w.requireCI(); ci != "" {
+		p := pushCI{candidate: c, repo: r, workflow: ci}
+		allowCancelled = p.preview(ctx, &b)
+	} else {
+		fmt.Fprintf(&b, "Push CI     unknown: %s passes no require-ci to the shared release workflow\n", releaseStartWorkflow)
+	}
 	if tag == "" {
 		b.WriteString("Previous    no published stable release\nDownloads   unknown (no stable release baseline)\n")
 	} else {
@@ -525,16 +537,20 @@ func (r *repository) preview(ctx context.Context, out io.Writer, c *candidate) e
 	if r.releaseBranch != r.DefaultBranchRef.Name {
 		fmt.Fprintf(&b, " --branch '%s'", strings.ReplaceAll(r.releaseBranch, "'", "'\\''"))
 	}
+	if allowCancelled {
+		b.WriteString(" --allow-cancelled")
+	}
 	b.WriteByte('\n')
 	_, err = io.WriteString(out, b.String())
 	return err
 }
 
 // start dispatches the release workflow. allowCancelled asks it to accept
-// push CI whose unsuccessful jobs were all cancelled; the input is sent only
-// when set, so workflows that do not declare it keep accepting dispatches.
+// push CI whose unsuccessful jobs were all cancelled. The optional inputs
+// branch and allow-cancelled are sent only when needed, so a workflow needs to
+// declare them only to use them; start refuses before dispatching when the
+// workflow lacks an input it would send.
 func (r *repository) start(ctx context.Context, out io.Writer, c *candidate, allowCancelled bool) error {
-	const workflow = "release-start.yml"
 	req := workflowDispatch{Ref: r.DefaultBranchRef.Name, Inputs: map[string]string{"version": c.version, "commit": c.sha}}
 	if r.releaseBranch != r.DefaultBranchRef.Name {
 		req.Inputs["branch"] = r.releaseBranch
@@ -542,16 +558,38 @@ func (r *repository) start(ctx context.Context, out io.Writer, c *candidate, all
 	if allowCancelled {
 		req.Inputs["allow-cancelled"] = "true"
 	}
+	w, err := r.releaseWorkflow(ctx)
+	if err != nil {
+		return err
+	}
+	if err := w.checkInputs(r.DefaultBranchRef.Name, req.Inputs); err != nil {
+		return err
+	}
 	// This API version returns the run created by the dispatch.
 	var run workflowRunRef
-	if err := r.gh.sendJSON(ctx, http.MethodPost, r.api()+"/actions/workflows/"+workflow+"/dispatches", "2026-03-10", req, &run); err != nil {
-		return fmt.Errorf("dispatch %s: %w; check %s/actions before retrying", workflow, err, r.URL)
+	if err := r.gh.sendJSON(ctx, http.MethodPost, r.api()+"/actions/workflows/"+releaseStartWorkflow+"/dispatches", "2026-03-10", req, &run); err != nil {
+		return fmt.Errorf("dispatch %s: %w; check %s/actions before retrying", releaseStartWorkflow, err, r.URL)
 	}
 	if run.URL == "" {
 		return fmt.Errorf("GitHub returned no workflow run URL; check %s/actions before retrying", r.URL)
 	}
-	_, err := fmt.Fprintln(out, run.URL)
+	_, err = fmt.Fprintln(out, run.URL)
 	return err
+}
+
+// releaseWorkflow reads release-start.yml from the default branch, which is
+// the version that a dispatch runs.
+func (r *repository) releaseWorkflow(ctx context.Context) (*releaseWorkflow, error) {
+	const file = ".github/workflows/" + releaseStartWorkflow
+	data, err := r.gh.getRaw(ctx, r.api()+"/contents/"+file+"?ref="+url.QueryEscape(r.DefaultBranchRef.Name))
+	if err != nil {
+		return nil, fmt.Errorf("read %s on %s: %w", file, r.DefaultBranchRef.Name, err)
+	}
+	w := &releaseWorkflow{}
+	if err := yaml.Load(data, w); err != nil {
+		return nil, fmt.Errorf("parse %s on %s: %w", file, r.DefaultBranchRef.Name, err)
+	}
+	return w, nil
 }
 
 type repositoryID struct {

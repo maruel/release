@@ -20,12 +20,10 @@ var errNoCIRun = errors.New("no push CI run")
 
 // publisher gates the cleanup commit on its parent’s CI and tags it after verifying the downloads.
 type publisher struct {
-	*candidate
+	pushCI
 
-	repo     *repository
 	assets   *assetBundle
 	progress io.Writer // Receives the CI runs being waited for and the cancelled jobs accepted.
-	workflow string    // Push CI workflow filename.
 	// allowCancelled accepts a completed run whose unsuccessful jobs were
 	// all cancelled, such as a job no hosted runner picked up.
 	allowCancelled bool
@@ -141,7 +139,7 @@ func (m *publisher) requireCI(ctx context.Context) error {
 	for time.Now().Before(deadline) {
 		// Bound the API calls as well as the time between polls.
 		pollCtx, cancel := context.WithDeadline(ctx, deadline)
-		run, err := m.findCIRun(pollCtx)
+		run, err := m.findRun(pollCtx)
 		cause := pollCtx.Err()
 		cancel()
 		switch {
@@ -152,16 +150,23 @@ func (m *publisher) requireCI(ctx context.Context) error {
 		case err != nil:
 			return fmt.Errorf("look up %s push CI at %s: %w", workflow, m.sha, errors.Join(err, cause))
 		default:
-			switch run.Status {
-			case "completed":
-				if run.Conclusion == "success" {
+			switch {
+			case run.Status == statusCompleted:
+				if run.Conclusion == conclusionSuccess {
 					return nil
 				}
-				if m.allowCancelled {
-					return m.acceptCancelledJobs(ctx, run)
+				if !m.allowCancelled {
+					return fmt.Errorf("%s push CI at %s concluded %q: %s", workflow, m.sha, run.Conclusion, run.URL)
 				}
-				return fmt.Errorf("%s push CI at %s concluded %q: %s", workflow, m.sha, run.Conclusion, run.URL)
-			case "requested", "queued", "waiting", "pending", "in_progress":
+				cancelled, err := m.cancelledJobs(ctx, run)
+				if err != nil {
+					return err
+				}
+				for _, j := range cancelled {
+					_, _ = fmt.Fprintf(m.progress, "Accepting cancelled %s job %q: %s\n", workflow, j.Name, j.URL)
+				}
+				return nil
+			case run.inProgress():
 				if !seen {
 					deadline = time.Now().Add(time.Hour)
 					seen = true
@@ -185,75 +190,6 @@ func (m *publisher) requireCI(ctx context.Context) error {
 	}
 	return fmt.Errorf("no %s push CI run for %s on %s within a minute; push the commit to %s or check %s",
 		workflow, m.sha, r.releaseBranch, r.releaseBranch, r.URL+"/actions/workflows/"+url.PathEscape(workflow))
-}
-
-// findCIRun returns the newest push run of workflow for the candidate on the release branch, or errNoCIRun.
-//
-// GitHub serves filtered run listings from an index that can lag by many
-// minutes: on 2026-12-02 a completed push run stayed missing from every
-// event, branch, head_sha, or created filter for over ten minutes while the
-// unfiltered listing returned it. Scan the unfiltered recent runs first, then
-// fall back to the filtered query for a commit older than that page.
-//
-// TODO: A run both missing from the lagging index and older than the 100
-// newest runs of workflow is not found; no release has hit this yet. If one
-// does, replace the two single-page queries with an iter.Seq2[ciRun, error]
-// that follows the Link rel="next" header page by page,
-// stops when the caller finds a match, and caps the pages per poll: requireCI
-// polls every 10s for up to an hour, and a missing run scans every page.
-func (m *publisher) findCIRun(ctx context.Context) (*ciRun, error) {
-	r := m.repo
-	path := r.api() + "/actions/workflows/" + url.PathEscape(m.workflow) + "/runs?"
-	for _, query := range []string{
-		"per_page=100",
-		"event=push&branch=" + url.QueryEscape(r.releaseBranch) + "&head_sha=" + m.sha + "&per_page=100",
-	} {
-		var list ciRunList
-		if err := r.gh.getJSON(ctx, path+query, &list); err != nil {
-			return nil, err
-		}
-		// GitHub lists the newest run first.
-		for i := range list.Runs {
-			if run := &list.Runs[i]; run.Event == "push" && run.HeadBranch == r.releaseBranch && run.HeadSHA == m.sha {
-				return run, nil
-			}
-		}
-	}
-	return nil, errNoCIRun
-}
-
-// acceptCancelledJobs accepts a completed unsuccessful run when its latest
-// attempt has at least one successful job and every other job was cancelled.
-// It reports each cancelled job on progress.
-func (m *publisher) acceptCancelledJobs(ctx context.Context, run *ciRun) error {
-	var list ciJobList
-	if err := m.repo.gh.getJSON(ctx, m.repo.api()+"/actions/runs/"+strconv.FormatInt(run.ID, 10)+"/jobs?per_page=100", &list); err != nil {
-		return fmt.Errorf("list %s push CI jobs at %s: %w", m.workflow, m.sha, err)
-	}
-	if list.TotalCount != len(list.Jobs) {
-		return fmt.Errorf("%s push CI at %s has %d jobs; only the first page of %d is checked: %s", m.workflow, m.sha, list.TotalCount, len(list.Jobs), run.URL)
-	}
-	var passed bool
-	var cancelled []ciJob
-	for _, j := range list.Jobs {
-		switch {
-		case j.Status != "completed":
-			return fmt.Errorf("%s push CI job %q at %s is %s: %s", m.workflow, j.Name, m.sha, j.Status, j.URL)
-		case j.Conclusion == "success":
-			passed = true
-		case j.Conclusion == "cancelled":
-			cancelled = append(cancelled, j)
-		default:
-			return fmt.Errorf("%s push CI job %q at %s concluded %q: %s", m.workflow, j.Name, m.sha, j.Conclusion, j.URL)
-		}
-	}
-	if !passed {
-		return fmt.Errorf("%s push CI at %s concluded %q without a successful job: %s", m.workflow, m.sha, run.Conclusion, run.URL)
-	}
-	for _, j := range cancelled {
-		_, _ = fmt.Fprintf(m.progress, "Accepting cancelled %s job %q: %s\n", m.workflow, j.Name, j.URL)
-	}
-	return nil
 }
 
 func (m *publisher) lookup(ctx context.Context) (*releaseState, error) {
@@ -296,31 +232,183 @@ func (m *publisher) lookup(ctx context.Context) (*releaseState, error) {
 	return state, nil
 }
 
+// maxRunPages caps the pages of 100 runs that [pushCI.findRun] reads per
+// query. [publisher.requireCI] polls every 10s for up to an hour: a run found on the last page
+// costs 720 requests in that hour, within the 1,000 requests per hour per
+// repository that GitHub grants GITHUB_TOKEN.
+const maxRunPages = 2
+
+// maxJobPages caps the pages of 100 jobs that [pushCI.cancelledJobs] reads.
+// A job matrix generates at most 256 jobs per workflow run, so 300 jobs leave
+// room for the jobs outside it.
+const maxJobPages = 3
+
+// pushCI is a candidate's push CI workflow on the release branch.
+type pushCI struct {
+	*candidate
+
+	repo     *repository
+	workflow string // Push CI workflow filename.
+}
+
+// findRun returns the newest push run of workflow for the candidate on the release branch, or [errNoCIRun].
+//
+// GitHub serves filtered run listings from an index that can lag by many
+// minutes: on 2026-12-02 a completed push run stayed missing from every
+// event, branch, head_sha, or created filter for over ten minutes while the
+// unfiltered listing returned it. Scan the unfiltered recent runs first, then
+// fall back to the filtered query for a commit older than those pages. Each
+// query stops at the first match or after [maxRunPages] pages.
+func (p *pushCI) findRun(ctx context.Context) (*ciRun, error) {
+	r := p.repo
+	path := r.api() + "/actions/workflows/" + url.PathEscape(p.workflow) + "/runs?"
+	for _, query := range []string{
+		"per_page=100",
+		"event=push&branch=" + url.QueryEscape(r.releaseBranch) + "&head_sha=" + p.sha + "&per_page=100",
+	} {
+		for list, err := range r.gh.pages[ciRunList](ctx, path+query, maxRunPages) {
+			if errors.Is(err, errPageLimit) {
+				break
+			}
+			if err != nil {
+				return nil, err
+			}
+			// GitHub lists the newest run first.
+			for i := range list.Runs {
+				if run := &list.Runs[i]; run.Event == "push" && run.HeadBranch == r.releaseBranch && run.HeadSHA == p.sha {
+					return run, nil
+				}
+			}
+		}
+	}
+	return nil, errNoCIRun
+}
+
+// cancelledJobs returns the cancelled jobs of a completed unsuccessful run
+// whose latest attempt has at least one successful job and every other job
+// cancelled. It returns a [*failedCIError] when a job failed or none
+// succeeded, and another error when the jobs cannot be classified.
+func (p *pushCI) cancelledJobs(ctx context.Context, run *ciRun) ([]ciJob, error) {
+	var passed bool
+	var cancelled []ciJob
+	path := p.repo.api() + "/actions/runs/" + strconv.FormatInt(run.ID, 10) + "/jobs?per_page=100"
+	for list, err := range p.repo.gh.pages[ciJobList](ctx, path, maxJobPages) {
+		if errors.Is(err, errPageLimit) {
+			return nil, fmt.Errorf("%s push CI at %s has more than %d jobs: %s", p.workflow, p.sha, 100*maxJobPages, run.URL)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("list %s push CI jobs at %s: %w", p.workflow, p.sha, err)
+		}
+		for _, j := range list.Jobs {
+			switch {
+			case j.Status != statusCompleted:
+				return nil, fmt.Errorf("%s push CI job %q at %s is %s: %s", p.workflow, j.Name, p.sha, j.Status, j.URL)
+			case j.Conclusion == conclusionSuccess:
+				passed = true
+			case j.Conclusion == conclusionCancelled:
+				cancelled = append(cancelled, j)
+			default:
+				return nil, &failedCIError{fmt.Errorf("%s push CI job %q at %s concluded %q: %s", p.workflow, j.Name, p.sha, j.Conclusion, j.URL)}
+			}
+		}
+	}
+	if !passed {
+		return nil, &failedCIError{fmt.Errorf("%s push CI at %s concluded %q without a successful job: %s", p.workflow, p.sha, run.Conclusion, run.URL)}
+	}
+	return cancelled, nil
+}
+
+// preview writes the Push CI line of a preview with the current state of the
+// candidate's run, without waiting for it, and the cancelled jobs when only
+// they failed. It reports whether [repository.start] needs --allow-cancelled. A lookup
+// failure is written as the reason the state is unknown.
+func (p *pushCI) preview(ctx context.Context, b *strings.Builder) bool {
+	fmt.Fprintf(b, "Push CI     %s ", p.workflow)
+	run, err := p.findRun(ctx)
+	switch {
+	case errors.Is(err, errNoCIRun):
+		fmt.Fprintf(b, "missing: no push run on %s\n", p.repo.releaseBranch)
+	case err != nil:
+		fmt.Fprintf(b, "unknown: %v\n", err)
+	case run.inProgress():
+		fmt.Fprintf(b, "in progress: %s\n", run.URL)
+	case run.Status != statusCompleted:
+		fmt.Fprintf(b, "unknown: unexpected status %q: %s\n", run.Status, run.URL)
+	case run.Conclusion == conclusionSuccess:
+		fmt.Fprintf(b, "succeeded: %s\n", run.URL)
+	default:
+		cancelled, err := p.cancelledJobs(ctx, run)
+		if _, failed := errors.AsType[*failedCIError](err); failed {
+			fmt.Fprintf(b, "failed: %s\n", run.URL)
+		} else if err != nil {
+			fmt.Fprintf(b, "unknown: %v\n", err)
+		} else {
+			fmt.Fprintf(b, "failed only through cancelled jobs: %s\n", run.URL)
+			for _, j := range cancelled {
+				fmt.Fprintf(b, "  %s\n", j.Name)
+			}
+			return true
+		}
+	}
+	return false
+}
+
+// failedCIError reports a push CI run that has a failed job or no
+// successful one.
+type failedCIError struct {
+	error
+}
+
 type ciRunList struct {
 	Runs []ciRun `json:"workflow_runs"`
 }
 
 type ciRun struct {
-	ID         int64  `json:"id"`
-	Event      string `json:"event"`
-	HeadBranch string `json:"head_branch"`
-	HeadSHA    string `json:"head_sha"`
-	Status     string `json:"status"`
-	Conclusion string `json:"conclusion"`
-	URL        string `json:"html_url"`
+	ID         int64        `json:"id"`
+	Event      string       `json:"event"`
+	HeadBranch string       `json:"head_branch"`
+	HeadSHA    string       `json:"head_sha"`
+	Status     ciStatus     `json:"status"`
+	Conclusion ciConclusion `json:"conclusion"`
+	URL        string       `json:"html_url"`
+}
+
+// inProgress reports whether the run has yet to complete.
+func (r *ciRun) inProgress() bool {
+	return slices.Contains([]ciStatus{statusInProgress, statusPending, statusQueued, statusRequested, statusWaiting}, r.Status)
 }
 
 type ciJobList struct {
-	TotalCount int     `json:"total_count"`
-	Jobs       []ciJob `json:"jobs"`
+	Jobs []ciJob `json:"jobs"`
 }
 
 type ciJob struct {
-	Name       string `json:"name"`
-	Status     string `json:"status"`
-	Conclusion string `json:"conclusion"`
-	URL        string `json:"html_url"`
+	Name       string       `json:"name"`
+	Status     ciStatus     `json:"status"`
+	Conclusion ciConclusion `json:"conclusion"`
+	URL        string       `json:"html_url"`
 }
+
+// ciStatus is the status of a GitHub Actions workflow run or job.
+type ciStatus string
+
+const (
+	statusCompleted  ciStatus = "completed"
+	statusInProgress ciStatus = "in_progress"
+	statusPending    ciStatus = "pending"
+	statusQueued     ciStatus = "queued"
+	statusRequested  ciStatus = "requested"
+	statusWaiting    ciStatus = "waiting"
+)
+
+// ciConclusion is the conclusion of a completed GitHub Actions workflow run or
+// job.
+type ciConclusion string
+
+const (
+	conclusionCancelled ciConclusion = "cancelled"
+	conclusionSuccess   ciConclusion = "success"
+)
 
 type releaseLookup struct {
 	ID   int64

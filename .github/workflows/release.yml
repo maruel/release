@@ -1,0 +1,177 @@
+# Publish a Go module release, with optional downloads, for a product's
+# release-start.yml dispatch.
+#
+# The caller declares the dispatch inputs version, commit, allow-cancelled and
+# branch; the jobs read them from github.event.inputs, so a caller cannot map
+# them differently. A called workflow receives the caller's github context and
+# GITHUB_TOKEN, and its jobs can only lower the permissions that the calling
+# job grants. Source: github/docs content/actions/reference/workflows-and-
+# actions/reusing-workflow-configurations.md, "github context" and "Supported
+# keywords for jobs that call a reusable workflow".
+#
+# Each job installs the tool at job.workflow_sha, the commit of this file that
+# the caller pinned. The workflow ref is then the one source of truth for the
+# tool that holds GH_TOKEN; the product's go.mod pin serves only local commands.
+# A rerun of a failed job keeps the workflow SHA of the first attempt and
+# downloads the artifact that the build job staged. Sources: contexts.md, "job
+# context"; reusing-workflow-configurations.md, "Behavior of reusable workflows
+# when re-running jobs".
+# TODO: Replace fromJSON(toJSON(job)).workflow_sha with job.workflow_sha when
+# actionlint types that property; v1.7.12 rejects it.
+#
+# Each job checks out the caller's default-branch dispatch ref without
+# persisted credentials. The build job has read-only permissions, so a
+# packaging failure leaves the remote untouched.
+name: Release
+
+on:
+  workflow_call:
+    inputs:
+      repository:
+        description: owner/name allowed to release; forks skip every job
+        required: true
+        type: string
+      require-ci:
+        description: Filename of the workflow that must pass on the push of the reviewed commit
+        required: true
+        type: string
+      package:
+        # Split on whitespace and run without a shell, so the input never
+        # becomes script text.
+        description: >-
+          Command run from the trusted checkout as `<package> VERSION RELEASE_SHA OUTPUT_DIR`; it
+          creates OUTPUT_DIR with the downloads and their checksums.txt. Empty publishes the module only.
+        type: string
+        default: ''
+      apt-packages:
+        description: Whitespace-separated Ubuntu packages the package command needs
+        type: string
+        default: ''
+      setup-uv:
+        description: Install uv for the package command
+        type: boolean
+        default: false
+
+env:
+  VERSION: ${{ github.event.inputs.version }}
+  COMMIT: ${{ github.event.inputs.commit }}
+  RELEASE_BRANCH: ${{ github.event.inputs.branch || github.event.repository.default_branch }}
+  ALLOW_CANCELLED: ${{ github.event.inputs.allow-cancelled || 'false' }}
+  REQUIRE_CI: ${{ inputs.require-ci }}
+
+jobs:
+  module:
+    if: >-
+      inputs.package == '' && github.event_name == 'workflow_dispatch' && github.repository == inputs.repository &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Install the release tool at this workflow's commit
+        env:
+          TOOL_SHA: ${{ fromJSON(toJSON(job)).workflow_sha }}
+        run: GOBIN="$RUNNER_TEMP/bin" go install "github.com/maruel/release@$TOOL_SHA"
+      - name: Check push CI and publish the module
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          "$RUNNER_TEMP/bin/release" publish-module "$VERSION" --branch "$RELEASE_BRANCH" --commit "$COMMIT"
+          --require-ci "$REQUIRE_CI" --allow-cancelled="$ALLOW_CANCELLED"
+
+  build:
+    if: >-
+      inputs.package != '' && github.event_name == 'workflow_dispatch' && github.repository == inputs.repository &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      release_sha: ${{ steps.prepare.outputs.release_sha }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Install the release tool at this workflow's commit
+        env:
+          TOOL_SHA: ${{ fromJSON(toJSON(job)).workflow_sha }}
+        run: GOBIN="$RUNNER_TEMP/bin" go install "github.com/maruel/release@$TOOL_SHA"
+      - name: Require successful push CI and prepare the release commit
+        id: prepare
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          release_sha=$("$RUNNER_TEMP/bin/release" prepare "$VERSION" --branch "$RELEASE_BRANCH" --commit "$COMMIT" \
+            --require-ci "$REQUIRE_CI" --allow-cancelled="$ALLOW_CANCELLED")
+          echo "release_sha=$release_sha" >> "$GITHUB_OUTPUT"
+      - name: Install the packaging dependencies
+        if: inputs.apt-packages != ''
+        env:
+          APT_PACKAGES: ${{ inputs.apt-packages }}
+        run: |
+          read -ra packages <<<"$APT_PACKAGES"
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends -- "${packages[@]}"
+      - if: inputs.setup-uv
+        uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+        with:
+          enable-cache: false
+      - name: Build the downloads and their checksums
+        env:
+          PACKAGE: ${{ inputs.package }}
+          RELEASE_SHA: ${{ steps.prepare.outputs.release_sha }}
+        run: |
+          read -ra package <<<"$PACKAGE"
+          "${package[@]}" "$VERSION" "$RELEASE_SHA" "$RUNNER_TEMP/assets"
+      - uses: actions/upload-artifact@v7
+        with:
+          retention-days: 1
+          name: assets
+          path: ${{ runner.temp }}/assets
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Install the release tool at this workflow's commit
+        env:
+          TOOL_SHA: ${{ fromJSON(toJSON(job)).workflow_sha }}
+        run: GOBIN="$RUNNER_TEMP/bin" go install "github.com/maruel/release@$TOOL_SHA"
+      - uses: actions/download-artifact@v8
+        with:
+          name: assets
+          path: ${{ runner.temp }}/assets
+      - name: Verify push CI, stage the downloads and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_SHA: ${{ needs.build.outputs.release_sha }}
+        run: >-
+          "$RUNNER_TEMP/bin/release" publish-assets "$VERSION" --branch "$RELEASE_BRANCH" --commit "$COMMIT"
+          --release-commit "$RELEASE_SHA" --require-ci "$REQUIRE_CI" --allow-cancelled="$ALLOW_CANCELLED"
+          --assets "$RUNNER_TEMP/assets"

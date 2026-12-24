@@ -25,31 +25,15 @@ concurrency:
   group: release-start-${{ inputs.version }}
   cancel-in-progress: false
 
-env:
-  VERSION: ${{ inputs.version }}
-  COMMIT: ${{ inputs.commit }}
-  RELEASE_BRANCH: ${{ inputs.branch || github.event.repository.default_branch }}
-  ALLOW_CANCELLED: ${{ inputs.allow-cancelled }}
+permissions:
+  contents: read
 
 jobs:
-  publish:
-    if: github.repository == 'maruel/release' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
-    runs-on: ubuntu-latest
+  release:
     permissions:
       actions: read
       contents: write
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - uses: actions/setup-go@v7
-        with:
-          go-version-file: go.mod
-          cache: false
-      - name: Check push CI and publish the module
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: >-
-          go run .
-          publish-module "$VERSION" --commit "$COMMIT" --branch "$RELEASE_BRANCH" --require-ci ci.yml
-          --allow-cancelled="$ALLOW_CANCELLED"
+    uses: ./.github/workflows/release.yml
+    with:
+      repository: maruel/release
+      require-ci: ci.yml

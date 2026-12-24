@@ -203,6 +203,8 @@ func TestRun(t *testing.T) {
 		return apiStep{Method: "POST", Path: api + "/actions/workflows/release-start.yml/dispatches", JSON: `{"ref":"trunk","inputs":{` + inputs + `}}`, Output: `{"html_url":"` + runURL + `"}`}
 	}
 	dispatch := dispatchStep(`"version":"` + version + `","commit":"` + historySHA + `"`)
+	caller := workflowStep(sharedCaller)
+	passed := recentRunsStep("ci.yml", workflowRun("push", "trunk", historySHA, "completed", "success"))
 	start := []string{"start", version, "--commit", historySHA}
 	t.Run("short lived backport branch", func(t *testing.T) {
 		const branchName = "fix/owner's-timeout"
@@ -212,19 +214,21 @@ func TestRun(t *testing.T) {
 		args := []string{"start", branchVersion, "--branch", branchName}
 		branchTip := apiStep{Path: api + "/commits/refs%2Fheads%2Ffix%2Fowner%27s-timeout", Output: `{"sha":"` + historySHA + `"}`}
 		calls := []apiStep{repoStep(`{"tagName":"v1.1.0"}`), branchTip, versionStep(branchVersion, releaseLookup{}), notesStep(historySHA, notes), releasesStep(base, latest)}
+		branchCI := recentRunsStep("ci.yml", workflowRun("push", branchName, historySHA, "completed", "success"))
 		probe := func(newer, prior string, extra ...apiStep) []apiStep {
 			return append(append(slices.Clone(calls), compareStep(latest, historySHA, newer), compareStep(base, historySHA, prior)), extra...)
 		}
 		t.Run("valid", func(t *testing.T) {
 			send := dispatchStep(`"version":"` + branchVersion + `","commit":"` + historySHA + `","branch":"` + branchName + `"`)
-			got, err := runWithAPI(t, args, probe("diverged", "ahead", send)...)
+			got, err := runWithAPI(t, args, probe("diverged", "ahead", caller, send)...)
 			if err != nil || got != runURL+"\n" {
 				t.Fatalf("dispatch returned %q, %v", got, err)
 			}
-			got, err = runWithAPI(t, append([]string{"preview"}, args[1:]...), probe("behind", "ahead", assetsStep(base))...)
+			got, err = runWithAPI(t, append([]string{"preview"}, args[1:]...), probe("behind", "ahead", caller, branchCI, assetsStep(base))...)
 			want := fmt.Sprintf(`Release     %s %s
 Commit      %s
 Branch      %s
+Push CI     ci.yml succeeded: https://github.com/example/product/actions/runs/3
 Previous    %s (previous release on this branch)
 Compare     %s/compare/%s...%s
 
@@ -247,7 +251,7 @@ Start command
 			// The most recent prerelease supplies the changelog while the last
 			// stable patch still has to be present in the reviewed history.
 			rc := "v1.0.1-rc.1"
-			prerelease := append(slices.Clone(calls[:4]), releasesStep(base, rc, latest), compareStep(latest, historySHA, "diverged"), compareStep(rc, historySHA, "ahead"), compareStep(base, historySHA, "ahead"), assetsStep(rc))
+			prerelease := append(slices.Clone(calls[:4]), releasesStep(base, rc, latest), compareStep(latest, historySHA, "diverged"), compareStep(rc, historySHA, "ahead"), compareStep(base, historySHA, "ahead"), caller, branchCI, assetsStep(rc))
 			got, err = runWithAPI(t, append([]string{"preview"}, args[1:]...), prerelease...)
 			want = strings.ReplaceAll(want, base, rc)
 			if err != nil || got != want {
@@ -262,6 +266,11 @@ Start command
 				if _, err := runWithAPI(t, args, probe(tc.newer, tc.prior)...); err == nil || !strings.Contains(err.Error(), tc.want) {
 					t.Fatalf("got %v, want %s", err, tc.want)
 				}
+			}
+			noBranch := workflowStep(strings.Replace(sharedCaller, "      branch:\n        type: string\n", "", 1))
+			want := `.github/workflows/release-start.yml on trunk must declare the workflow_dispatch input "branch"; add it as shown in https://github.com/maruel/release#adopt-the-release-workflow`
+			if _, err := runWithAPI(t, args, probe("diverged", "ahead", noBranch)...); err == nil || err.Error() != want {
+				t.Fatalf("got %v, want %s", err, want)
 			}
 			const future = "v1.20.1"
 			forward := []string{"start", future, "--branch", branchName}
@@ -310,15 +319,33 @@ Start command
 			})
 			t.Run("cancelled jobs allowed", func(t *testing.T) {
 				failed := recentRunsStep("test.yml", run("completed", "failure"))
-				jobs := jobsStep(0, [2]string{"check: ubuntu-latest", "success"}, [2]string{"check: macos-latest", "cancelled"})
+				jobs := jobsStep([2]string{"check: ubuntu-latest", "success"}, [2]string{"check: macos-latest", "cancelled"})
 				out, err := runWithAPI(t, append(slices.Clone(args), "--allow-cancelled"), append(slices.Clone(candidate), module, failed, jobs)...)
 				if err != nil || out != "" {
 					t.Fatalf("got %q, %v", out, err)
 				}
 			})
+			t.Run("on the second page of recent runs", func(t *testing.T) {
+				steps := append(slices.Clone(candidate), module)
+				steps = append(steps, pagedSteps(decoys, ci)...)
+				out, err := runWithAPI(t, args, steps...)
+				if err != nil || out != "" {
+					t.Fatalf("got %q, %v", out, err)
+				}
+			})
+			t.Run("cancelled jobs over two pages", func(t *testing.T) {
+				failed := recentRunsStep("test.yml", run("completed", "failure"))
+				jobs := pagedSteps(jobsStep([2]string{"check: macos-latest", "cancelled"}), jobsStep([2]string{"check: ubuntu-latest", "success"}))
+				out, err := runWithAPI(t, append(slices.Clone(args), "--allow-cancelled"), append(append(slices.Clone(candidate), module, failed), jobs...)...)
+				if err != nil || out != "" {
+					t.Fatalf("got %q, %v", out, err)
+				}
+			})
 			t.Run("older than the recent runs", func(t *testing.T) {
+				// The page cap stops the recent-run scan before a third page.
 				older := pushRunsStep("test.yml", "trunk", historySHA, run("completed", "success"))
-				out, err := runWithAPI(t, args, append(slices.Clone(candidate), module, decoys, older)...)
+				recent := pagedSteps(decoys, decoys, decoys)[:2]
+				out, err := runWithAPI(t, args, append(append(slices.Clone(candidate), module), append(recent, older)...)...)
 				if err != nil || out != "" {
 					t.Fatalf("got %q, %v", out, err)
 				}
@@ -338,17 +365,19 @@ Start command
 			t.Run("cancelled jobs allowed", func(t *testing.T) {
 				failed := recentRunsStep("test.yml", run("completed", "failure"))
 				allow := append(slices.Clone(args), "--allow-cancelled")
+				success := jobsStep([2]string{"check: ubuntu-latest", "success"})
 				for _, tc := range []struct {
 					name string
-					jobs apiStep
+					jobs []apiStep
 					want string
 				}{
-					{"failed job", jobsStep(0, [2]string{"check: macos-latest", "cancelled"}, [2]string{"check: ubuntu-latest", "failure"}), `test.yml push CI job "check: ubuntu-latest" at ` + historySHA + ` concluded "failure": https://github.com/example/product/actions/runs/3/job/1`},
-					{"no successful job", jobsStep(0, [2]string{"check: macos-latest", "cancelled"}), "test.yml push CI at " + historySHA + ` concluded "failure" without a successful job: https://github.com/example/product/actions/runs/3`},
-					{"unchecked page", jobsStep(101, [2]string{"check: ubuntu-latest", "success"}), "test.yml push CI at " + historySHA + " has 101 jobs; only the first page of 1 is checked: https://github.com/example/product/actions/runs/3"},
+					{"failed job", []apiStep{jobsStep([2]string{"check: macos-latest", "cancelled"}, [2]string{"check: ubuntu-latest", "failure"})}, `test.yml push CI job "check: ubuntu-latest" at ` + historySHA + ` concluded "failure": https://github.com/example/product/actions/runs/3/job/1`},
+					{"failed job on the second page", pagedSteps(success, jobsStep([2]string{"check: macos-latest", "failure"})), `test.yml push CI job "check: macos-latest" at ` + historySHA + ` concluded "failure": https://github.com/example/product/actions/runs/3/job/0`},
+					{"no successful job", []apiStep{jobsStep([2]string{"check: macos-latest", "cancelled"})}, "test.yml push CI at " + historySHA + ` concluded "failure" without a successful job: https://github.com/example/product/actions/runs/3`},
+					{"more jobs than the page cap", pagedSteps(success, success, success, success)[:3], "test.yml push CI at " + historySHA + " has more than 300 jobs: https://github.com/example/product/actions/runs/3"},
 				} {
 					t.Run(tc.name, func(t *testing.T) {
-						out, err := runWithAPI(t, allow, append(slices.Clone(candidate), module, failed, tc.jobs)...)
+						out, err := runWithAPI(t, allow, append(append(slices.Clone(candidate), module, failed), tc.jobs...)...)
 						if err == nil || err.Error() != tc.want || out != "" {
 							t.Fatalf("got %q, %v; want %s", out, err, tc.want)
 						}
@@ -380,22 +409,37 @@ Start command
 	t.Run("valid", func(t *testing.T) {
 		t.Run("dispatch remote default branch tip", func(t *testing.T) {
 			commit := tipStep(historySHA)
-			got, err := runWithAPI(t, []string{"start", version}, repo, commit, free, notesStep(historySHA, notes), dispatch)
+			got, err := runWithAPI(t, []string{"start", version}, repo, commit, free, notesStep(historySHA, notes), caller, dispatch)
 			if err != nil || got != runURL+"\n" {
 				t.Fatalf("got %q, %v; want %q", got, err, runURL)
 			}
 		})
 		t.Run("dispatch reviewed candidate", func(t *testing.T) {
-			got, err := runWithAPI(t, start, append(slices.Clone(pinned), dispatch)...)
+			got, err := runWithAPI(t, start, append(slices.Clone(pinned), caller, dispatch)...)
 			if err != nil || got != runURL+"\n" {
 				t.Fatalf("got %q, %v; want %q", got, err, runURL)
 			}
 		})
 		t.Run("dispatch allowing cancelled CI jobs", func(t *testing.T) {
 			allow := dispatchStep(`"version":"` + version + `","commit":"` + historySHA + `","allow-cancelled":"true"`)
-			got, err := runWithAPI(t, append(slices.Clone(start), "--allow-cancelled"), append(slices.Clone(pinned), allow)...)
+			got, err := runWithAPI(t, append(slices.Clone(start), "--allow-cancelled"), append(slices.Clone(pinned), caller, allow)...)
 			if err != nil || got != runURL+"\n" {
 				t.Fatalf("got %q, %v; want %q", got, err, runURL)
+			}
+		})
+		t.Run("dispatch from a copied workflow", func(t *testing.T) {
+			got, err := runWithAPI(t, start, append(slices.Clone(pinned), workflowStep(copiedCaller), dispatch)...)
+			if err != nil || got != runURL+"\n" {
+				t.Fatalf("got %q, %v; want %q", got, err, runURL)
+			}
+		})
+		t.Run("preview without a require-ci", func(t *testing.T) {
+			const line = "\nPush CI     unknown: release-start.yml passes no require-ci to the shared release workflow\n"
+			for name, workflow := range map[string]string{"copied": copiedCaller, "shared": strings.Replace(sharedCaller, "      require-ci: ci.yml\n", "", 1)} {
+				got, err := runWithAPI(t, []string{"preview", version}, append(slices.Clone(pinned), releasesStep(), workflowStep(workflow))...)
+				if err != nil || !strings.Contains(got, line) {
+					t.Fatalf("%s: got %q, %v; want line %q", name, got, err, line)
+				}
 			}
 		})
 		t.Run("changelog in public body before the documentation queue", func(t *testing.T) {
@@ -404,7 +448,7 @@ Start command
 			steps := []apiStep{repoStep(`{"tagName":"v0.3.0"}`), tipStep(historySHA), free, notesStep(historySHA, "# Pending release notes\n\n"+body+"\n\n## Documentation updates\n"+queue),
 				releasesStep("v2.0.0", tag, "v0.2.0", "v0.10.0", "nightly"),
 				compareStep("v0.10.0", historySHA, "diverged"), compareStep(tag, historySHA, "ahead"),
-				assetsStep(tag)}
+				caller, passed, assetsStep(tag)}
 			got, err := runWithAPI(t, []string{"preview", version}, steps...)
 			_, rest, ok := strings.Cut(got, "\nGitHub release body\n\n")
 			public, rest, queued := strings.Cut(rest, "\n\nQueued documentation updates\n\n")
@@ -419,7 +463,7 @@ Start command
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { _ = os.Remove("go.mod") })
-			got, err := runWithAPI(t, []string{"preview", version}, append(slices.Clone(pinned), releasesStep())...)
+			got, err := runWithAPI(t, []string{"preview", version}, append(slices.Clone(pinned), releasesStep(), caller, passed)...)
 			if err != nil || !strings.HasSuffix(got, "\nStart command\n  go tool release start "+version+" --commit "+historySHA+"\n") {
 				t.Fatalf("got %q, %v", got, err)
 			}
@@ -438,7 +482,7 @@ Start command
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				steps := append([]apiStep{repoStep(`{"tagName":"` + tc.latest + `"}`), tipStep(historySHA), notesStep(historySHA, tc.notes)}, tagsStep(tc.tags...)...)
-				steps = append(steps, versionStep(tc.version, releaseLookup{}), releasesStep(tc.latest), compareStep(tc.latest, historySHA, "ahead"), assetsStep(tc.latest))
+				steps = append(steps, versionStep(tc.version, releaseLookup{}), releasesStep(tc.latest), compareStep(tc.latest, historySHA, "ahead"), caller, passed, assetsStep(tc.latest))
 				got, err := runWithAPI(t, []string{"preview"}, steps...)
 				if err != nil {
 					t.Fatal(err)
@@ -457,8 +501,9 @@ Start command
 			sha   string
 			steps []apiStep
 		}{
-			{"first release on remote default", []string{"preview", version}, defaultSHA, []apiStep{repo, tipStep(defaultSHA), free, notesStep(defaultSHA, firstNotes), releasesStep()}},
-			{"explicit default-branch tip", []string{"preview", "v1.0.0-rc.1", "--commit", historySHA}, historySHA, []apiStep{repo, tipStep(historySHA), versionStep("v1.0.0-rc.1", releaseLookup{}), notesStep(historySHA, firstNotes), releasesStep()}},
+			{"first release on remote default", []string{"preview", version}, defaultSHA, []apiStep{repo, tipStep(defaultSHA), free, notesStep(defaultSHA, firstNotes), releasesStep(), caller,
+				recentRunsStep("ci.yml", workflowRun("push", "trunk", defaultSHA, "completed", "success"))}},
+			{"explicit default-branch tip", []string{"preview", "v1.0.0-rc.1", "--commit", historySHA}, historySHA, []apiStep{repo, tipStep(historySHA), versionStep("v1.0.0-rc.1", releaseLookup{}), notesStep(historySHA, firstNotes), releasesStep(), caller, passed}},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				got, err := runWithAPI(t, tc.args, tc.steps...)
@@ -467,6 +512,7 @@ Start command
 				}
 				want := fmt.Sprintf(`Release     https://github.com/example/product %[1]s
 Commit      %[2]s
+Push CI     ci.yml succeeded: https://github.com/example/product/actions/runs/3
 Previous    no published stable release
 Downloads   unknown (no stable release baseline)
 
@@ -482,6 +528,55 @@ Start command
 				}
 			})
 		}
+		t.Run("preview push CI", func(t *testing.T) {
+			const runsURL = repoURL + "/actions/runs/3"
+			run := func(status, conclusion string) apiStep {
+				return recentRunsStep("ci.yml", workflowRun("push", "trunk", historySHA, status, conclusion))
+			}
+			failed := run("completed", "failure")
+			denied := recentRunsStep("ci.yml")
+			denied.Status = http.StatusNotFound
+			jobsDenied := jobsStep()
+			jobsDenied.Status = http.StatusNotFound
+			for _, tc := range []struct {
+				name  string
+				steps []apiStep
+				ci    string // Push CI line and its list.
+				flags string // Start command flags after --commit.
+			}{
+				{"missing", []apiStep{recentRunsStep("ci.yml"), pushRunsStep("ci.yml", "trunk", historySHA)}, "ci.yml missing: no push run on trunk\n", ""},
+				{"in progress", []apiStep{run("in_progress", "")}, "ci.yml in progress: " + runsURL + "\n", ""},
+				{"success", []apiStep{passed}, "ci.yml succeeded: " + runsURL + "\n", ""},
+				{"failed job", []apiStep{failed, jobsStep([2]string{"check: ubuntu-latest", "success"}, [2]string{"check: macos-latest", "cancelled"}, [2]string{"lint", "failure"})}, "ci.yml failed: " + runsURL + "\n", ""},
+				{"cancelled without a successful job", []apiStep{run("completed", "cancelled"), jobsStep([2]string{"check: macos-latest", "cancelled"})}, "ci.yml failed: " + runsURL + "\n", ""},
+				{"failed only through cancelled jobs", []apiStep{failed, jobsStep([2]string{"check: ubuntu-latest", "success"}, [2]string{"check: macos-latest", "cancelled"}, [2]string{"check: windows-latest", "cancelled"})},
+					"ci.yml failed only through cancelled jobs: " + runsURL + "\n  check: macos-latest\n  check: windows-latest\n", " --allow-cancelled"},
+				{"run lookup failure", []apiStep{denied}, "ci.yml unknown: GET https://api.github.com/" + api + "/actions/workflows/ci.yml/runs?per_page=100: HTTP 404: response lost\n", ""},
+				{"job lookup failure", []apiStep{failed, jobsDenied}, "ci.yml unknown: list ci.yml push CI jobs at " + historySHA + ": GET https://api.github.com/" + api + "/actions/runs/3/jobs?per_page=100: HTTP 404: response lost\n", ""},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					got, err := runWithAPI(t, []string{"preview", version}, append(append(slices.Clone(pinned), releasesStep(), caller), tc.steps...)...)
+					want := `Release     ` + repoURL + ` ` + version + `
+Commit      ` + historySHA + `
+Push CI     ` + tc.ci + `Previous    no published stable release
+Downloads   unknown (no stable release baseline)
+
+GitHub release body
+
+` + body + `
+
+Queued documentation updates
+
+- Private guide edits.
+
+Start command
+  release start ` + version + ` --commit ` + historySHA + tc.flags + "\n"
+					if err != nil || got != want {
+						t.Fatalf("got %q, %v; want %q", got, err, want)
+					}
+				})
+			}
+		})
 	})
 	t.Run("error", func(t *testing.T) {
 		failedDispatch := dispatch
@@ -513,8 +608,10 @@ Start command
 			{"stale preview", []string{"preview", version, "--commit", foreignSHA}, []apiStep{repo, tipStep(defaultSHA)}, "not the tip of trunk"},
 			{"stale start", start, []apiStep{repo, tipStep(defaultSHA)}, "not the tip of trunk"},
 			{"stale build", []string{"prepare", version, "--commit", historySHA, "--require-ci", "ci.yml"}, []apiStep{repo, tipStep(defaultSHA)}, "not the tip of trunk"},
-			{"workflow unavailable", start, append(slices.Clone(pinned), failedDispatch), "before retrying"},
-			{"dispatch response lost", start, append(slices.Clone(pinned), noURL), "before retrying"},
+			{"workflow unavailable", start, append(slices.Clone(pinned), caller, failedDispatch), "before retrying"},
+			{"dispatch response lost", start, append(slices.Clone(pinned), caller, noURL), "before retrying"},
+			{"undeclared allow-cancelled", append(slices.Clone(start), "--allow-cancelled"), append(slices.Clone(pinned), workflowStep(strings.Replace(sharedCaller, "      allow-cancelled:\n        type: boolean\n", "", 1))), `release-start.yml on trunk must declare the workflow_dispatch input "allow-cancelled"; add it as shown in https://github.com/maruel/release#adopt-the-release-workflow`},
+			{"release-start.yml missing", start, append(slices.Clone(pinned), apiStep{Path: caller.Path, Status: http.StatusNotFound}), "read .github/workflows/release-start.yml on trunk"},
 			{"title-only release", start, []apiStep{repo, tipStep(historySHA), free, notesStep(historySHA, "# Pending release notes\n")}, "add public release notes"},
 			{"empty public notes", start, []apiStep{repo, tipStep(historySHA), free, notesStep(historySHA, "# Pending release notes\n\n## Documentation updates\n- Guide only.")}, "add public release notes"},
 		} {
@@ -592,13 +689,26 @@ func workflowRun(event, branch, sha, status, conclusion string) string {
 }
 
 // jobsStep answers the job listing of run 3 with completed jobs given as
-// name and conclusion. total overrides the reported job count when nonzero.
-func jobsStep(total int, jobs ...[2]string) apiStep {
+// name and conclusion.
+func jobsStep(jobs ...[2]string) apiStep {
 	list := make([]string, 0, len(jobs))
 	for i, j := range jobs {
 		list = append(list, fmt.Sprintf(`{"name":%q,"status":"completed","conclusion":%q,"html_url":"https://github.com/example/product/actions/runs/3/job/%d"}`, j[0], j[1], i))
 	}
-	return apiStep{Path: api + "/actions/runs/3/jobs?per_page=100", Output: fmt.Sprintf(`{"total_count":%d,"jobs":[%s]}`, cmp.Or(total, len(list)), strings.Join(list, ","))}
+	return apiStep{Path: api + "/actions/runs/3/jobs?per_page=100", Output: `{"jobs":[` + strings.Join(list, ",") + "]}"}
+}
+
+// pagedSteps serves the listing of the first page over the given pages: each
+// page links the next one, which GitHub addresses by repository ID.
+func pagedSteps(pages ...apiStep) []apiStep {
+	pages = slices.Clone(pages)
+	rest := strings.TrimPrefix(pages[0].Path, api+"/")
+	for i := 1; i < len(pages); i++ {
+		next := fmt.Sprintf("https://api.github.com/repositories/1/%s&page=%d", rest, i+1)
+		pages[i].Path = next
+		pages[i-1].Link = `<` + next + `>; rel="next"`
+	}
+	return pages
 }
 
 func tipStep(sha string) apiStep {
@@ -629,23 +739,67 @@ func releasesStep(tags ...string) apiStep {
 
 // tagsStep lists tags over two pages to follow the Link header.
 func tagsStep(tags ...string) []apiStep {
-	page := func(tags []string) string {
+	page := func(tags []string) apiStep {
 		items := make([]string, len(tags))
 		for i, tag := range tags {
 			items[i] = fmt.Sprintf(`{"name":%q}`, tag)
 		}
-		return "[" + strings.Join(items, ",") + "]"
+		return apiStep{Path: api + "/tags?per_page=100", Output: "[" + strings.Join(items, ",") + "]"}
 	}
-	const next = "https://api.github.com/repositories/1/tags?per_page=100&page=2"
 	n := len(tags) / 2
-	return []apiStep{
-		{Path: api + "/tags?per_page=100", Output: page(tags[:n]), Link: `<` + next + `>; rel="next", <` + next + `>; rel="last"`},
-		{Path: next, Output: page(tags[n:])},
-	}
+	return pagedSteps(page(tags[:n]), page(tags[n:]))
 }
 
 func compareStep(tag, sha, status string) apiStep {
 	return apiStep{Path: api + "/compare/" + tag + "..." + sha + "?per_page=1", Output: `{"status":"` + status + `"}`}
+}
+
+// sharedCaller is a release-start.yml that declares every input
+// [repository.start] sends and calls the shared workflow; [copiedCaller] runs
+// the tool in its own steps.
+const (
+	sharedCaller = `name: Release
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        required: true
+        type: string
+      commit:
+        required: true
+        type: string
+      allow-cancelled:
+        type: boolean
+        default: false
+      branch:
+        type: string
+jobs:
+  release:
+    uses: maruel/release/.github/workflows/release.yml@v0.2.0
+    with:
+      repository: example/product
+      require-ci: ci.yml
+      setup-uv: true
+`
+	copiedCaller = `name: Release
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        required: true
+      commit:
+        required: true
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - run: go tool release prepare "$VERSION" --commit "$COMMIT" --require-ci ci.yml
+`
+)
+
+// workflowStep answers the read of release-start.yml on the default branch.
+func workflowStep(content string) apiStep {
+	return apiStep{Path: api + "/contents/.github/workflows/release-start.yml?ref=trunk", Output: content}
 }
 
 func notesStep(sha, content string) apiStep {
