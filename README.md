@@ -116,6 +116,12 @@ receives `version`, `commit` and, for a non-default branch, `branch`. Open the r
 follow the checks and publication. If dispatch fails or the connection drops,
 check the repository’s Actions runs before starting another one.
 
+When push CI is red only because GitHub cancelled jobs, for example a
+`macos-latest` job that no hosted runner picked up, add `--allow-cancelled`
+to the start command. The run then passes if at least one job succeeded and
+every other job was cancelled. A failed or timed-out job still blocks. The
+log lists each cancelled job.
+
 To check release readiness on its own, run `release check-ci vX.Y.Z --commit
 <SHA> --require-ci <workflow>`. Pass the same `--branch` when checking a fix.
 It verifies the selected tip, notes, module path and CI without creating the local Git objects used for packaging.
@@ -130,6 +136,10 @@ CI workflow filename.
 
 Add the optional string dispatch input `branch`
 and set `RELEASE_BRANCH` to `${{ inputs.branch || github.event.repository.default_branch }}`.
+Add the boolean dispatch input `allow-cancelled` with `default: false` and pass
+`--allow-cancelled="$ALLOW_CANCELLED"` to every `prepare` and `publish-*` call,
+with `ALLOW_CANCELLED` set to `${{ inputs.allow-cancelled }}`. Without the input,
+`release start --allow-cancelled` fails to dispatch.
 The required CI workflow must run on pushes to that branch. Keep the release
 workflow, publisher and any steps with signing credentials on the trusted
 default-branch checkout.

@@ -308,6 +308,14 @@ Start command
 					t.Fatalf("got %q, %v", out, err)
 				}
 			})
+			t.Run("cancelled jobs allowed", func(t *testing.T) {
+				failed := recentRunsStep("test.yml", run("completed", "failure"))
+				jobs := jobsStep(0, [2]string{"check: ubuntu-latest", "success"}, [2]string{"check: macos-latest", "cancelled"})
+				out, err := runWithAPI(t, append(slices.Clone(args), "--allow-cancelled"), append(slices.Clone(candidate), module, failed, jobs)...)
+				if err != nil || out != "" {
+					t.Fatalf("got %q, %v", out, err)
+				}
+			})
 			t.Run("older than the recent runs", func(t *testing.T) {
 				older := pushRunsStep("test.yml", "trunk", historySHA, run("completed", "success"))
 				out, err := runWithAPI(t, args, append(slices.Clone(candidate), module, decoys, older)...)
@@ -327,6 +335,26 @@ Start command
 			})
 		})
 		t.Run("error", func(t *testing.T) {
+			t.Run("cancelled jobs allowed", func(t *testing.T) {
+				failed := recentRunsStep("test.yml", run("completed", "failure"))
+				allow := append(slices.Clone(args), "--allow-cancelled")
+				for _, tc := range []struct {
+					name string
+					jobs apiStep
+					want string
+				}{
+					{"failed job", jobsStep(0, [2]string{"check: macos-latest", "cancelled"}, [2]string{"check: ubuntu-latest", "failure"}), `test.yml push CI job "check: ubuntu-latest" at ` + historySHA + ` concluded "failure": https://github.com/example/product/actions/runs/3/job/1`},
+					{"no successful job", jobsStep(0, [2]string{"check: macos-latest", "cancelled"}), "test.yml push CI at " + historySHA + ` concluded "failure" without a successful job: https://github.com/example/product/actions/runs/3`},
+					{"unchecked page", jobsStep(101, [2]string{"check: ubuntu-latest", "success"}), "test.yml push CI at " + historySHA + " has 101 jobs; only the first page of 1 is checked: https://github.com/example/product/actions/runs/3"},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						out, err := runWithAPI(t, allow, append(slices.Clone(candidate), module, failed, tc.jobs)...)
+						if err == nil || err.Error() != tc.want || out != "" {
+							t.Fatalf("got %q, %v; want %s", out, err, tc.want)
+						}
+					})
+				}
+			})
 			for _, tc := range []struct {
 				name     string
 				polls    []apiStep
@@ -359,6 +387,13 @@ Start command
 		})
 		t.Run("dispatch reviewed candidate", func(t *testing.T) {
 			got, err := runWithAPI(t, start, append(slices.Clone(pinned), dispatch)...)
+			if err != nil || got != runURL+"\n" {
+				t.Fatalf("got %q, %v; want %q", got, err, runURL)
+			}
+		})
+		t.Run("dispatch allowing cancelled CI jobs", func(t *testing.T) {
+			allow := dispatchStep(`"version":"` + version + `","commit":"` + historySHA + `","allow-cancelled":"true"`)
+			got, err := runWithAPI(t, append(slices.Clone(start), "--allow-cancelled"), append(slices.Clone(pinned), allow)...)
 			if err != nil || got != runURL+"\n" {
 				t.Fatalf("got %q, %v; want %q", got, err, runURL)
 			}
@@ -553,7 +588,17 @@ func pushRunsStep(workflow, branch, sha string, runs ...string) apiStep {
 
 // workflowRun is one run as the listing reports it.
 func workflowRun(event, branch, sha, status, conclusion string) string {
-	return fmt.Sprintf(`{"event":%q,"head_branch":%q,"head_sha":%q,"status":%q,"conclusion":%q,"html_url":"https://github.com/example/product/actions/runs/3"}`, event, branch, sha, status, conclusion)
+	return fmt.Sprintf(`{"id":3,"event":%q,"head_branch":%q,"head_sha":%q,"status":%q,"conclusion":%q,"html_url":"https://github.com/example/product/actions/runs/3"}`, event, branch, sha, status, conclusion)
+}
+
+// jobsStep answers the job listing of run 3 with completed jobs given as
+// name and conclusion. total overrides the reported job count when nonzero.
+func jobsStep(total int, jobs ...[2]string) apiStep {
+	list := make([]string, 0, len(jobs))
+	for i, j := range jobs {
+		list = append(list, fmt.Sprintf(`{"name":%q,"status":"completed","conclusion":%q,"html_url":"https://github.com/example/product/actions/runs/3/job/%d"}`, j[0], j[1], i))
+	}
+	return apiStep{Path: api + "/actions/runs/3/jobs?per_page=100", Output: fmt.Sprintf(`{"total_count":%d,"jobs":[%s]}`, cmp.Or(total, len(list)), strings.Join(list, ","))}
 }
 
 func tipStep(sha string) apiStep {

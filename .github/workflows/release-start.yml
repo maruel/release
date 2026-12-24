@@ -13,6 +13,10 @@ on:
         description: Full SHA of the reviewed tip of the selected branch
         required: true
         type: string
+      allow-cancelled:
+        description: Accept push CI whose unsuccessful jobs were all cancelled
+        type: boolean
+        default: false
       branch:
         description: Branch containing the reviewed commit (defaults to the repository default)
         type: string
@@ -25,6 +29,7 @@ env:
   VERSION: ${{ inputs.version }}
   COMMIT: ${{ inputs.commit }}
   RELEASE_BRANCH: ${{ inputs.branch || github.event.repository.default_branch }}
+  ALLOW_CANCELLED: ${{ inputs.allow-cancelled }}
 
 jobs:
   publish:
@@ -47,3 +52,4 @@ jobs:
         run: >-
           go run .
           publish-module "$VERSION" --commit "$COMMIT" --branch "$RELEASE_BRANCH" --require-ci ci.yml
+          --allow-cancelled="$ALLOW_CANCELLED"

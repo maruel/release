@@ -24,7 +24,7 @@ import (
 	"golang.org/x/mod/semver"
 )
 
-const usage = "usage: release check\n       release preview [vX.Y.Z] [--branch BRANCH] [--commit FULL_SHA]\n       release start vX.Y.Z [--branch BRANCH] [--commit FULL_SHA]\n       release prepare vX.Y.Z [--branch BRANCH] --commit FULL_SHA --require-ci WORKFLOW\n       release publish-module vX.Y.Z [--branch BRANCH] --commit FULL_SHA --require-ci WORKFLOW\n       release publish-assets vX.Y.Z [--branch BRANCH] --commit FULL_SHA --release-commit RELEASE_SHA --require-ci WORKFLOW --assets DIR\n       release check-ci vX.Y.Z [--branch BRANCH] --commit FULL_SHA --require-ci WORKFLOW"
+const usage = "usage: release check\n       release preview [vX.Y.Z] [--branch BRANCH] [--commit FULL_SHA]\n       release start vX.Y.Z [--branch BRANCH] [--commit FULL_SHA] [--allow-cancelled]\n       release prepare vX.Y.Z [--branch BRANCH] --commit FULL_SHA --require-ci WORKFLOW [--allow-cancelled]\n       release publish-module vX.Y.Z [--branch BRANCH] --commit FULL_SHA --require-ci WORKFLOW [--allow-cancelled]\n       release publish-assets vX.Y.Z [--branch BRANCH] --commit FULL_SHA --release-commit RELEASE_SHA --require-ci WORKFLOW [--allow-cancelled] --assets DIR\n       release check-ci vX.Y.Z [--branch BRANCH] --commit FULL_SHA --require-ci WORKFLOW [--allow-cancelled]"
 
 // fullSHA matches a full SHA-1 or SHA-256 object name.
 var fullSHA = regexp.MustCompile("^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$")
@@ -75,6 +75,7 @@ func run(ctx context.Context, args []string, out, progress io.Writer) error {
 	flags := flag.NewFlagSet(action, flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	var commit, workflow, dir, built, selected string
+	var allowCancelled bool
 	flags.Func("branch", "published branch containing the reviewed fix", func(s string) error {
 		name, err := git(ctx, nil, "check-ref-format", "--branch", s)
 		if err != nil || strings.TrimSuffix(string(name), "\n") != s {
@@ -94,6 +95,9 @@ func run(ctx context.Context, args []string, out, progress io.Writer) error {
 	needsCI := publishing || action == "prepare" || action == "check-ci"
 	if needsCI {
 		flags.StringVar(&workflow, "require-ci", "", "push workflow filename")
+	}
+	if needsCI || action == "start" {
+		flags.BoolVar(&allowCancelled, "allow-cancelled", false, "accept push CI whose unsuccessful jobs were all cancelled")
 	}
 	if action == "publish-assets" {
 		flags.StringVar(&built, "release-commit", "", "SHA used to build the archives")
@@ -189,11 +193,11 @@ func run(ctx context.Context, args []string, out, progress io.Writer) error {
 	}
 	switch action {
 	case "start":
-		return repo.start(ctx, out, c)
+		return repo.start(ctx, out, c, allowCancelled)
 	case "publish-module", "publish-assets", "check-ci", "prepare":
-		p := publisher{repo: repo, candidate: c, progress: progress}
+		p := publisher{repo: repo, candidate: c, progress: progress, workflow: workflow, allowCancelled: allowCancelled}
 		if !publishing {
-			if err := p.requireCI(ctx, workflow); err != nil || action == "check-ci" {
+			if err := p.requireCI(ctx); err != nil || action == "check-ci" {
 				return err
 			}
 		}
@@ -215,7 +219,7 @@ func run(ctx context.Context, args []string, out, progress io.Writer) error {
 				return fmt.Errorf("read assets: %w", err)
 			}
 		}
-		return p.publish(ctx, out, workflow)
+		return p.publish(ctx, out)
 	default:
 		return repo.preview(ctx, out, c)
 	}
@@ -526,11 +530,17 @@ func (r *repository) preview(ctx context.Context, out io.Writer, c *candidate) e
 	return err
 }
 
-func (r *repository) start(ctx context.Context, out io.Writer, c *candidate) error {
+// start dispatches the release workflow. allowCancelled asks it to accept
+// push CI whose unsuccessful jobs were all cancelled; the input is sent only
+// when set, so workflows that do not declare it keep accepting dispatches.
+func (r *repository) start(ctx context.Context, out io.Writer, c *candidate, allowCancelled bool) error {
 	const workflow = "release-start.yml"
 	req := workflowDispatch{Ref: r.DefaultBranchRef.Name, Inputs: map[string]string{"version": c.version, "commit": c.sha}}
 	if r.releaseBranch != r.DefaultBranchRef.Name {
 		req.Inputs["branch"] = r.releaseBranch
+	}
+	if allowCancelled {
+		req.Inputs["allow-cancelled"] = "true"
 	}
 	// This API version returns the run created by the dispatch.
 	var run workflowRunRef

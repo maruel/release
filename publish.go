@@ -24,16 +24,20 @@ type publisher struct {
 
 	repo     *repository
 	assets   *assetBundle
-	progress io.Writer // Receives the CI runs being waited for.
+	progress io.Writer // Receives the CI runs being waited for and the cancelled jobs accepted.
+	workflow string    // Push CI workflow filename.
+	// allowCancelled accepts a completed run whose unsuccessful jobs were
+	// all cancelled, such as a job no hosted runner picked up.
+	allowCancelled bool
 }
 
-func (m *publisher) publish(ctx context.Context, out io.Writer, workflow string) error {
+func (m *publisher) publish(ctx context.Context, out io.Writer) error {
 	state, err := m.lookup(ctx)
 	if err != nil {
 		return err
 	}
 	if state.release == nil || state.release.Draft {
-		if err := m.requireCI(ctx, workflow); err != nil {
+		if err := m.requireCI(ctx); err != nil {
 			return err
 		}
 		if err := gitRepository(m.repo.URL).advanceRelease(ctx, m.candidate, m.repo.releaseBranch); err != nil {
@@ -116,8 +120,9 @@ func (m *publisher) write(ctx context.Context, existing *githubRelease, draft bo
 }
 
 // requireCI checks the candidate’s root module path and waits for its push CI.
-func (m *publisher) requireCI(ctx context.Context, workflow string) error {
+func (m *publisher) requireCI(ctx context.Context) error {
 	r := m.repo
+	workflow := m.workflow
 	data, err := r.gh.getRaw(ctx, r.api()+"/contents/go.mod?ref="+m.sha)
 	if err != nil {
 		return fmt.Errorf("read go.mod at %s: %w", m.sha, err)
@@ -136,7 +141,7 @@ func (m *publisher) requireCI(ctx context.Context, workflow string) error {
 	for time.Now().Before(deadline) {
 		// Bound the API calls as well as the time between polls.
 		pollCtx, cancel := context.WithDeadline(ctx, deadline)
-		run, err := m.findCIRun(pollCtx, workflow)
+		run, err := m.findCIRun(pollCtx)
 		cause := pollCtx.Err()
 		cancel()
 		switch {
@@ -149,10 +154,13 @@ func (m *publisher) requireCI(ctx context.Context, workflow string) error {
 		default:
 			switch run.Status {
 			case "completed":
-				if run.Conclusion != "success" {
-					return fmt.Errorf("%s push CI at %s concluded %q: %s", workflow, m.sha, run.Conclusion, run.URL)
+				if run.Conclusion == "success" {
+					return nil
 				}
-				return nil
+				if m.allowCancelled {
+					return m.acceptCancelledJobs(ctx, run)
+				}
+				return fmt.Errorf("%s push CI at %s concluded %q: %s", workflow, m.sha, run.Conclusion, run.URL)
 			case "requested", "queued", "waiting", "pending", "in_progress":
 				if !seen {
 					deadline = time.Now().Add(time.Hour)
@@ -193,9 +201,9 @@ func (m *publisher) requireCI(ctx context.Context, workflow string) error {
 // that follows the Link rel="next" header page by page,
 // stops when the caller finds a match, and caps the pages per poll: requireCI
 // polls every 10s for up to an hour, and a missing run scans every page.
-func (m *publisher) findCIRun(ctx context.Context, workflow string) (*ciRun, error) {
+func (m *publisher) findCIRun(ctx context.Context) (*ciRun, error) {
 	r := m.repo
-	path := r.api() + "/actions/workflows/" + url.PathEscape(workflow) + "/runs?"
+	path := r.api() + "/actions/workflows/" + url.PathEscape(m.workflow) + "/runs?"
 	for _, query := range []string{
 		"per_page=100",
 		"event=push&branch=" + url.QueryEscape(r.releaseBranch) + "&head_sha=" + m.sha + "&per_page=100",
@@ -212,6 +220,40 @@ func (m *publisher) findCIRun(ctx context.Context, workflow string) (*ciRun, err
 		}
 	}
 	return nil, errNoCIRun
+}
+
+// acceptCancelledJobs accepts a completed unsuccessful run when its latest
+// attempt has at least one successful job and every other job was cancelled.
+// It reports each cancelled job on progress.
+func (m *publisher) acceptCancelledJobs(ctx context.Context, run *ciRun) error {
+	var list ciJobList
+	if err := m.repo.gh.getJSON(ctx, m.repo.api()+"/actions/runs/"+strconv.FormatInt(run.ID, 10)+"/jobs?per_page=100", &list); err != nil {
+		return fmt.Errorf("list %s push CI jobs at %s: %w", m.workflow, m.sha, err)
+	}
+	if list.TotalCount != len(list.Jobs) {
+		return fmt.Errorf("%s push CI at %s has %d jobs; only the first page of %d is checked: %s", m.workflow, m.sha, list.TotalCount, len(list.Jobs), run.URL)
+	}
+	var passed bool
+	var cancelled []ciJob
+	for _, j := range list.Jobs {
+		switch {
+		case j.Status != "completed":
+			return fmt.Errorf("%s push CI job %q at %s is %s: %s", m.workflow, j.Name, m.sha, j.Status, j.URL)
+		case j.Conclusion == "success":
+			passed = true
+		case j.Conclusion == "cancelled":
+			cancelled = append(cancelled, j)
+		default:
+			return fmt.Errorf("%s push CI job %q at %s concluded %q: %s", m.workflow, j.Name, m.sha, j.Conclusion, j.URL)
+		}
+	}
+	if !passed {
+		return fmt.Errorf("%s push CI at %s concluded %q without a successful job: %s", m.workflow, m.sha, run.Conclusion, run.URL)
+	}
+	for _, j := range cancelled {
+		_, _ = fmt.Fprintf(m.progress, "Accepting cancelled %s job %q: %s\n", m.workflow, j.Name, j.URL)
+	}
+	return nil
 }
 
 func (m *publisher) lookup(ctx context.Context) (*releaseState, error) {
@@ -259,9 +301,22 @@ type ciRunList struct {
 }
 
 type ciRun struct {
+	ID         int64  `json:"id"`
 	Event      string `json:"event"`
 	HeadBranch string `json:"head_branch"`
 	HeadSHA    string `json:"head_sha"`
+	Status     string `json:"status"`
+	Conclusion string `json:"conclusion"`
+	URL        string `json:"html_url"`
+}
+
+type ciJobList struct {
+	TotalCount int     `json:"total_count"`
+	Jobs       []ciJob `json:"jobs"`
+}
+
+type ciJob struct {
+	Name       string `json:"name"`
 	Status     string `json:"status"`
 	Conclusion string `json:"conclusion"`
 	URL        string `json:"html_url"`
